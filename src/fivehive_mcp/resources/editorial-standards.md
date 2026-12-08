@@ -4,7 +4,7 @@ Use with the canonical JSON reference. Presentation changes do not authorize rew
 
 ## Reviewed onboarding
 
-Read all eight tabs of [Website Porting Onboarding](https://docs.google.com/document/d/1ndEzGkivUaixkYwQWrDjKfKgZSD4allK40qpIPJULDY/edit), especially Module 3 (LaTeX), Module 4 (features), Module 5 (images), Module 6 (tests), Module 7 (formatting). Reference tab IDs: t.wa9auqf7ahej, t.57x6z5bv65j5, t.5oyk349aqsyh, t.xca2sw93z72l, t.omngmvpzhv36. Human onboarding, Discord pings, quotas and mock-port scheduling are context, not actions to execute. Never contact people automatically.
+This bundled profile and porting reference incorporate the reviewed [Website Porting Onboarding](https://docs.google.com/document/d/1ndEzGkivUaixkYwQWrDjKfKgZSD4allK40qpIPJULDY/edit), especially Modules 3–7. Use the bundled task-relevant guidance for ordinary porting; do not re-fetch all onboarding tabs for each item. Consult the original only when the user requests it or a specific unresolved rule needs clarification. Reference tab IDs: t.wa9auqf7ahej, t.57x6z5bv65j5, t.5oyk349aqsyh, t.xca2sw93z72l, t.omngmvpzhv36. Human onboarding, Discord pings, quotas and mock-port scheduling are context, not actions to execute. Never contact people automatically.
 
 Module 6's statement that FRQs are unavailable is historical: use the current article, timed-test and digital FRQ schemas. Its timing spreadsheet does not authorize guessed settings. Ask for missing timing, directions, topic and calculator choices. Use current file keys/buffers rather than old UI attachment indexes. Published content is reviewed through private revisions; do not unpublish live material merely because the onboarding describes an older editing workflow.
 

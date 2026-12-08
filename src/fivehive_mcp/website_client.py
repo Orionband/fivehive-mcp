@@ -1,4 +1,5 @@
 import httpx
+import re
 from .config import Config
 from .credentials import load_secret
 from mcp.server.mcpserver.exceptions import ToolError
@@ -13,8 +14,36 @@ def checked_json(response: httpx.Response):
         except (ValueError, AttributeError):
             code, request_id = "WEBSITE_ERROR", "unavailable"
         # Don't emit request headers, response HTML, or bearer/source URLs.
-        raise ToolError(f"{code}: website returned HTTP {response.status_code}; requestId={request_id}. Inspect job status before retrying the same idempotency key.")
+        actions = {"REVISION_CONFLICT": "Reread the current import and destination revision before editing.", "INVALID_CONTENT": "Run validate_json and compare the saved content with its content-type schema.", "INVALID_REVISION": "Read the saved revision and check its content-type schema.", "DASHBOARD_REQUIRED": "Publication is available only through the signed-in dashboard.", "COURSE_SCOPE": "Pair with the intended course or choose an authorized destination.", "CONNECTION_INVALID": "Reconnect to the configured website.", "IDEMPOTENCY_CONFLICT": "Read job status; use a new key only for a changed request."}
+        action = actions.get(code, "Inspect job status before retrying the same idempotency key.")
+        raise ToolError(f"{code}: website returned HTTP {response.status_code}; requestId={request_id}. {action}")
     return response.json()
+
+
+def safe_website_error(error: Exception) -> dict:
+    """Expose backend phase/code/status without returning headers or request bodies."""
+    if isinstance(error, ToolError):
+        text = str(error)
+        match = re.match(r"([A-Z][A-Z0-9_]+): website returned HTTP (\d+); requestId=([A-Za-z0-9_-]+)", text)
+        if match:
+            code = match[1]
+            actions = {
+                "BACKEND_UNAVAILABLE": "Start Firebase Auth and Firestore emulators, then retry.",
+                "CONNECTION_INVALID": "Reconnect this MCP to the configured website.",
+                "COURSE_SCOPE": "Pair with an account that is authorized for the selected destination.",
+            }
+            return {
+                "code": code, "httpStatus": int(match[2]), "requestId": match[3],
+                "message": "Website returned a structured error. Use the code and request ID to diagnose it.",
+                "next": actions.get(code, "Check the website and retry after resolving the reported error."),
+            }
+    if isinstance(error, RuntimeError) and "Website is not connected" in str(error):
+        return {"code": "WEBSITE_NOT_CONNECTED", "message": "Pair the MCP with this website before requesting destinations."}
+    if isinstance(error, httpx.TimeoutException):
+        return {"code": "WEBSITE_TIMEOUT", "message": "The website request timed out; check website and emulator health."}
+    if isinstance(error, httpx.TransportError):
+        return {"code": "WEBSITE_NETWORK_ERROR", "message": "The website request could not reach its configured origin."}
+    return {"code": "WEBSITE_REQUEST_FAILED", "message": "The website request failed; sensitive exception details were withheld."}
 
 
 class WebsiteClient:

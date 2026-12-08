@@ -15,6 +15,6 @@ This mapping is implemented as a retrieval guide for the MCP. The MCP calls `doc
 | links, bookmarks, rich links, chips, dropdowns | display text plus target metadata | validated links or plain text | unsafe/unresolved external target |
 | headers, footers, breaks, columns | separate layout inventory | omission or explicit conversion | semantic content would be lost |
 
-Google image `contentUri` values are temporary and must be downloaded during extraction. Native equation objects do not expose LaTeX. The MCP therefore stops and asks the user when no authoritative equation representation is available. It does not export PDF or DOCX.
+Google image `contentUri` values are temporary. Prefer the Drive connector's streamed DOCX fetch and pass its `file_uri` to `start_port` as `source_file`, together with `google_doc` and the selected tab. The MCP verifies the complete download and matches DOCX images to that tab; source text remains the structured Docs snapshot. Unmatched images are reported rather than assigned by guesswork. Reuse `sourcePath` as `docx_path` for later tabs. An existing port can use `attach_docx_image_backup` with the downloaded file. Native equation objects do not expose LaTeX; when neither authoritative formula text nor an image is available, ask the user.
 
 The website-specific schema and all field-level rules remain in `docs/google-docs-porting-reference.md`.

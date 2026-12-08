@@ -36,27 +36,46 @@ def _normalize(document: dict, tabs: list[dict]) -> tuple[list[dict], list[dict]
         tab_id = tab.get("tabId")
         document_tab = tab.get("documentTab") or {"body": tab.get("body", {})}
         inline_objects = document_tab.get("inlineObjects") or document.get("inlineObjects", {})
+        lists = document_tab.get("lists") or document.get("lists", {})
+        def normalize_elements(elements, node_id):
+            runs = []
+            for element in elements:
+                if "textRun" in element:
+                    run = element["textRun"]
+                    runs.append({"content": run.get("content", ""), "startIndex": element.get("startIndex"), "endIndex": element.get("endIndex"), "style": run.get("textStyle", {})})
+                elif "inlineObjectElement" in element:
+                    asset_id = element["inlineObjectElement"].get("inlineObjectId")
+                    embedded = inline_objects.get(asset_id, {}).get("inlineObjectProperties", {}).get("embeddedObject", {})
+                    assets.append({"assetId": asset_id, "nodeId": node_id, "startIndex": element.get("startIndex"), "endIndex": element.get("endIndex"), "description": embedded.get("description"), "mimeType": embedded.get("mimeType"), "contentUri": embedded.get("imageProperties", {}).get("contentUri")})
+                    runs.append({"assetId": asset_id, "kind": "image"})
+                else:
+                    kind = next((k for k in element if k not in {"startIndex", "endIndex", "suggestedInsertionIds", "suggestedDeletionIds"}), "unknown")
+                    runs.append({"kind": kind, "raw": element})
+                    diagnostics.append({"code": "SOURCE_ELEMENT_REQUIRES_REVIEW", "severity": "warning", "category": "quality", "source": {"tabId": tab_id, "nodeId": node_id}, "message": f"Preserved {kind}; inspect its source representation before converting."})
+            return runs
         for index, structural in enumerate(document_tab.get("body", {}).get("content", [])):
             node_id = f"{tab_id}:{index}"
             if "paragraph" in structural:
                 paragraph = structural["paragraph"]
-                runs = []
-                for element in paragraph.get("elements", []):
-                    if "textRun" in element:
-                        run = element["textRun"]
-                        runs.append({"content": run.get("content", ""), "startIndex": element.get("startIndex"), "endIndex": element.get("endIndex"), "style": run.get("textStyle", {})})
-                    if "inlineObjectElement" in element:
-                        asset_id = element["inlineObjectElement"].get("inlineObjectId")
-                        embedded = inline_objects.get(asset_id, {}).get("inlineObjectProperties", {}).get("embeddedObject", {})
-                        assets.append({"assetId": asset_id, "nodeId": node_id, "startIndex": element.get("startIndex"), "endIndex": element.get("endIndex"), "description": embedded.get("description"), "mimeType": embedded.get("mimeType"), "contentUri": embedded.get("imageProperties", {}).get("contentUri")})
-                nodes.append({"nodeId": node_id, "tabId": tab_id, "kind": "paragraph", "startIndex": structural.get("startIndex"), "endIndex": structural.get("endIndex"), "style": paragraph.get("paragraphStyle", {}), "bullet": paragraph.get("bullet"), "runs": runs})
+                runs = normalize_elements(paragraph.get("elements", []), node_id)
+                bullet = paragraph.get("bullet")
+                definition = None
+                if bullet:
+                    level = bullet.get("nestingLevel", 0)
+                    levels = lists.get(bullet.get("listId"), {}).get("listProperties", {}).get("nestingLevels", [])
+                    definition = levels[level] if level < len(levels) else None
+                    if definition is None:
+                        diagnostics.append({"code": "SOURCE_LIST_UNRESOLVED", "severity": "warning", "source": {"nodeId": node_id}, "message": "List definition is unavailable; do not guess numbering."})
+                nodes.append({"nodeId": node_id, "tabId": tab_id, "kind": "paragraph", "startIndex": structural.get("startIndex"), "endIndex": structural.get("endIndex"), "style": paragraph.get("paragraphStyle", {}), "bullet": bullet, "listDefinition": definition, "runs": runs})
             elif "table" in structural:
                 table = structural["table"]
                 rows = []
                 for row in table.get("tableRows", []):
                     cells = []
                     for cell in row.get("tableCells", []):
-                        cells.append({"content": cell.get("content", []), "rowSpan": cell.get("rowSpan", 1), "columnSpan": cell.get("columnSpan", 1)})
+                        cell_content = cell.get("content", [])
+                        paragraphs = [normalize_elements(p.get("paragraph", {}).get("elements", []), node_id) for p in cell_content]
+                        cells.append({"content": cell_content, "paragraphs": paragraphs, "rowSpan": cell.get("tableCellStyle", {}).get("rowSpan", cell.get("rowSpan", 1)), "columnSpan": cell.get("tableCellStyle", {}).get("columnSpan", cell.get("columnSpan", 1))})
                     rows.append(cells)
                 nodes.append({"nodeId": node_id, "tabId": tab_id, "kind": "table", "startIndex": structural.get("startIndex"), "endIndex": structural.get("endIndex"), "rows": rows})
             elif "sectionBreak" in structural:
@@ -64,7 +83,11 @@ def _normalize(document: dict, tabs: list[dict]) -> tuple[list[dict], list[dict]
             else:
                 unknown = next(iter(structural), "unknown")
                 nodes.append({"nodeId": node_id, "tabId": tab_id, "kind": unknown, "startIndex": structural.get("startIndex"), "endIndex": structural.get("endIndex")})
-                diagnostics.append({"code": "UNKNOWN_ELEMENT", "severity": "blocking", "source": {"tabId": tab_id, "nodeId": node_id}, "message": f"Unsupported Google Docs element: {unknown}"})
+                nodes[-1]["raw"] = structural
+                diagnostics.append({"code": "UNKNOWN_ELEMENT", "severity": "warning", "source": {"tabId": tab_id, "nodeId": node_id}, "message": f"Unsupported Google Docs element retained for review: {unknown}"})
+        for region in ("footnotes", "headers", "footers", "positionedObjects"):
+            if document_tab.get(region) or document.get(region):
+                diagnostics.append({"code": "SEPARATE_SOURCE_REGION", "severity": "warning", "source": {"tabId": tab_id}, "message": f"Inspect separately stored {region} retained in the source snapshot; body extraction alone is incomplete."})
     return nodes, assets, diagnostics
 
 

@@ -11,6 +11,7 @@ dependencies = [
   "keyring>=25,<26",
   "platformdirs>=4.3,<5",
   "Pillow>=11,<12",
+  "playwright>=1.56,<2",
 ]
 
 [project.optional-dependencies]

@@ -2,12 +2,30 @@ from pathlib import Path
 import os
 import tomllib
 from platformdirs import user_config_path, user_data_path
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
+from urllib.parse import urlsplit
 
 
 class Config(BaseModel):
     website_base_url: str = "http://localhost:3000"
     profile: str = "default"
+
+    @field_validator("website_base_url")
+    @classmethod
+    def website_url(cls, value):
+        parsed = urlsplit(value)
+        if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"} or not parsed.hostname:
+            raise ValueError("Use a website origin without credentials, path, query or fragment")
+        if parsed.scheme != "https" and not (parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}):
+            raise ValueError("Use HTTPS except for a loopback development website")
+        return value.rstrip("/")
+
+    @field_validator("profile")
+    @classmethod
+    def profile_name(cls, value):
+        if not value or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in value):
+            raise ValueError("Profile must be a plain name, not a path")
+        return value
 
     @property
     def data_dir(self) -> Path:

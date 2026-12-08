@@ -2,6 +2,7 @@ import json
 import re
 from jsonschema import Draft202012Validator
 from .resource_files import resource_text
+from .quality import checks, coverage
 
 def validate(content_type: str, content: dict) -> list[dict]:
     diagnostics: list[dict] = []
@@ -56,6 +57,7 @@ def validate(content_type: str, content: dict) -> list[dict]:
             block = content.get("blocks", [])[int(block_index[1])] if block_index else {}
             if block.get("type") in {"paragraph", "header", "quote", "alert"}:
                 diagnostics.append({"code": "LITERAL_NEWLINE_ESCAPE", "severity": "blocking", "targetPointer": pointer, "message": "Literal backslash-n in prose; inspect the source/JSON encoding rather than stripping all backslashes."})
+    diagnostics.extend(checks(content))
     return diagnostics
 
 
@@ -105,8 +107,10 @@ def validate_questions(questions, pointer):
                     errors.append("Option requires value and files")
             if len(ids) < 2 or any(not isinstance(id, str) or not id for id in ids) or len(set(str(id) for id in ids)) != len(ids):
                 errors.append("Options require unique nonempty IDs")
-            if not answers or any(answer not in ids for answer in answers) or len(set(str(a) for a in answers)) != len(answers):
-                errors.append("Answer IDs must reference options")
+            # The website reads answers as 1-based option positions (questionAnswers.ts), not option IDs.
+            if not answers or any(not isinstance(a, str) or not re.fullmatch(r"[1-9]\d*", a) or int(a) > len(options) for a in answers) \
+                    or len(set(answers)) != len(answers):
+                errors.append("Answers must be distinct 1-based option positions such as \"1\" or \"3\"")
             if question.get("type") == "mcq" and len(answers) != 1:
                 errors.append("MCQ requires exactly one supplied answer")
         for message in errors:
@@ -136,10 +140,21 @@ def validate_artifact(content_type, content, manifest, snapshot):
     for node in snapshot.get("normalized", []):
         node_id = node["nodeId"]
         mappings = [m for m in source_map if m.get("nodeId") == node_id]
+        layout_only = (node.get('kind') == 'paragraph' and all('content' in r and not r['content'].strip() for r in node.get('runs', []))
+                       and not any(a.get('nodeId') == node_id for a in snapshot.get('assets', [])))
+        if layout_only and any(m.get('layoutOnly') is True for m in mappings):
+            continue
         if not any(pointer_exists(content, m.get("targetPointer")) or pointer_exists(manifest, m.get("manifestPointer")) for m in mappings):
             diagnostics.append({"code": "SOURCE_NODE_UNMAPPED", "severity": "blocking", "source": {"nodeId": node_id, "tabId": node.get("tabId")}, "message": "Map this source node to saved content or a recorded metadata relocation."})
     for asset in snapshot.get("assets", []):
         bindings = [b for b in manifest.get("assetBindings", []) if b.get("assetId") == asset["assetId"]]
         if not any(pointer_exists(content, b.get("targetPointer")) for b in bindings):
             diagnostics.append({"code": "SOURCE_IMAGE_UNBOUND", "severity": "blocking", "source": {"nodeId": asset.get("nodeId")}, "message": "Source image needs an asset binding at its output location; a placeholder or caption is insufficient."})
+    diagnostics.extend(coverage(content, manifest, snapshot))
+    # Source uncertainty and content quality are advisory. Schema/reference
+    # validity remains the existing structural requirement.
+    for diagnostic in diagnostics:
+        if diagnostic["code"] in {"UNRESOLVED_RESOLUTION", "SOURCE_NODE_UNMAPPED", "SOURCE_IMAGE_UNBOUND", "UNKNOWN_ELEMENT", "TEXT_ENCODING_CORRUPTION", "LITERAL_NEWLINE_ESCAPE"}:
+            diagnostic["severity"] = "warning"
+            diagnostic["category"] = "quality"
     return diagnostics

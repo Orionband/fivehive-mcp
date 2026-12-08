@@ -40,11 +40,12 @@ def test_question_card_requires_complete_buffers_and_answer_references():
     buffer = lambda value: {"value": value, "files": []}
     question = {"type": "mcq", "question": buffer("Which?"), "options": [
         {"id": "a", "value": buffer("A")}, {"id": "b", "value": buffer("B")}
-    ], "answers": ["b"], "content": buffer(""), "explanation": buffer("A is incorrect. Source.\n\nB is correct. Source."), "topic": "source-topic"}
+    ], "answers": ["2"], "content": buffer(""), "explanation": buffer("A is incorrect. Source.\n\nB is correct. Source."), "topic": "source-topic"}
     content["blocks"].append({"id": "q1", "type": "questionsAddCard", "data": {"instanceId": "unique-1", "questions": [question]}})
     assert validate("chapter", content) == []
-    question["answers"] = ["missing"]
-    assert "INVALID_QUESTION" in {d["code"] for d in validate("chapter", content)}
+    for bad in (["b"], ["3"], ["0"], ["missing"]):
+        question["answers"] = bad
+        assert "INVALID_QUESTION" in {d["code"] for d in validate("chapter", content)}, bad
 def test_porting_reference_matches_canonical_document():
     canonical = Path(__file__).resolve().parents[1] / "docs" / "google-docs-porting-reference.md"
     assert resource_text("porting-reference.md") == canonical.read_text(encoding="utf-8")
@@ -52,13 +53,14 @@ def test_porting_reference_matches_canonical_document():
 
 def test_mcp_stdio_serves_instruction_and_schema_resources():
     import json
+    import os
     import sys
     from jsonschema import Draft202012Validator
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
     async def check():
-        async with stdio_client(StdioServerParameters(command=sys.executable, args=["-B", "-m", "fivehive_mcp.server"])) as (read, write):
+        async with stdio_client(StdioServerParameters(command=sys.executable, args=["-B", "-m", "fivehive_mcp.server"], env={**os.environ, "FIVEHIVE_MCP_LEGACY_TOOLS": "1"})) as (read, write):
             async with ClientSession(read, write) as client:
                 await client.initialize()
                 result = await client.call_tool("instructions", {"content_type": "chapter"})
@@ -79,5 +81,30 @@ def test_mcp_stdio_serves_instruction_and_schema_resources():
                     resource = await client.read_resource(payload["schemaUris"][content_type])
                     schema = json.loads(resource.contents[0].text)
                     Draft202012Validator.check_schema(schema)
+
+    asyncio.run(check())
+
+
+def test_mcp_stdio_default_tools_are_the_text_draft_surface():
+    import os
+    import sys
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    async def check():
+        env = {k: v for k, v in os.environ.items() if k != "FIVEHIVE_MCP_LEGACY_TOOLS"}
+        async with stdio_client(StdioServerParameters(command=sys.executable, args=["-B", "-m", "fivehive_mcp.server"], env=env)) as (read, write):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                names = {tool.name for tool in (await client.list_tools()).tools}
+                assert names == {"doctor", "connect_website", "exchange_website", "disconnect", "list_destinations",
+                     "start_port", "read_draft_text", "read_source_text", "edit_draft", "write_draft", "batch_edit_draft", "replace_draft_lines", "check_port", "finish_port", "port_status", "read_port_report", "review_port_finding", "review_port_findings", "recheck_port_preview", "read_port_source", "copy_port_source", "remember_port_settings", "crop_choice_images", "confirm_choice_crops"}
+                tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+                schema = tools['batch_edit_draft'].input_schema
+                assert schema['properties']['edits']['type'] == 'array'
+                invalid = await client.call_tool('batch_edit_draft', {'edits': [
+                    {'old_text': 'x', 'new_text': 'y', 'expected_matches': True}
+                ]})
+                assert invalid.is_error
 
     asyncio.run(check())
