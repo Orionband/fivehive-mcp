@@ -36,27 +36,68 @@ def snapshot(tmp_path):
 
 
 class FakeClient:
-    def __init__(self):
-        self.posts, self.puts, self.saved = [], [], None
+    def __init__(self, existing=None):
+        self.posts, self.puts, self.asset_uploads, self.gets = [], [], [], []
+        self.items = dict(existing or {})
+        self.counter = 0
+
+    def _key(self, subject, unit, content_type, content_id):
+        return (subject, unit, content_type, content_id)
 
     def post(self, path, payload, key=None):
+        from mcp.server.mcpserver.exceptions import ToolError
         self.posts.append((path, payload, key))
-        if path.endswith("/prepare"):
-            return {"importId": "imp1", "state": "staging"}
-        revision = f"rev{len(self.posts)}"
-        content = copy.deepcopy(payload["content"])
-        for binding in payload["assetBindings"]:
-            parent, leaf = binding["targetPointer"].rsplit("/", 1)
-            pointer_get(content, parent)[leaf] = binding["websiteAsset"]["url"].replace("imp1", revision)
-        self.saved = content
-        return {"importId": "imp1", "revisionId": revision, "revisionHash": "h", "previewUrl": f"/admin/imports/imp1?revisionId={revision}"}
+        assert path == "/api/mcp/v1/content"
+        dest = payload["destination"]
+        subject, unit, mode = dest["subjectSlug"], dest["unitId"], dest["mode"]
+        content_type = payload["contentType"]
+        if mode == "update":
+            content_id = dest["contentId"]
+            record = self.items.get(self._key(subject, unit, content_type, content_id))
+            if record is None:
+                raise ToolError("NOT_FOUND: website returned HTTP 404; requestId=req-404.")
+            if payload.get("expectedUpdatedAt") != record["contentVersion"]:
+                raise ToolError("CONTENT_CONFLICT: website returned HTTP 409; requestId=req-409. Reread the current website content and its contentVersion before saving again.")
+        else:
+            self.counter += 1
+            content_id = dest.get("contentId") or f"content-{self.counter}"
+        self.counter += 1
+        version = f"v{self.counter}"
+        record = {
+            "contentId": content_id,
+            "contentType": content_type,
+            "destination": {"subjectSlug": subject, "unitId": unit, "contentId": content_id, "mode": "update"},
+            "editorUrl": f"/admin/subjects/{subject}/units/{unit}/{content_type}/{content_id}/edit",
+            "previewUrl": f"/{subject}/{unit}/{content_id}",
+            "contentVersion": version,
+            "content": copy.deepcopy(payload["content"]),
+            "metadata": copy.deepcopy(payload["metadata"]),
+        }
+        self.items[self._key(subject, unit, content_type, content_id)] = record
+        return {k: record[k] for k in ("contentId", "contentType", "destination", "editorUrl", "previewUrl", "contentVersion")}
 
-    def put_bytes(self, path, data, content_type):
-        self.puts.append(path)
-        return {"storagePath": "p", "sha256": "s", "size": len(data), "contentType": content_type}
+    def post_bytes(self, path, data, content_type):
+        import hashlib
+        assert path == "/api/mcp/v1/content/assets"
+        self.asset_uploads.append((path, data, content_type))
+        digest = hashlib.sha256(data).hexdigest()
+        n = len(self.asset_uploads)
+        return {
+            "url": f"https://firebasestorage.googleapis.com/v0/b/fivehive/o/asset-{n}.png?alt=media",
+            "storagePath": f"content-assets/asset-{n}.png",
+            "contentType": content_type,
+            "size": len(data),
+            "sha256": digest,
+        }
 
     def get(self, path):
-        return {"revision": {"content": self.saved}}
+        from urllib.parse import parse_qs, urlsplit
+        self.gets.append(path)
+        parsed = urlsplit(path)
+        assert parsed.path == "/api/mcp/v1/content"
+        qs = parse_qs(parsed.query, keep_blank_values=True)
+        key = (qs["subjectSlug"][0], qs["unitId"][0], qs["contentType"][0], qs["contentId"][0])
+        return copy.deepcopy(self.items[key])
 
 
 @pytest.fixture
@@ -187,10 +228,10 @@ def test_source_comparison_warns_and_explicit_override_stays_visible(config, tmp
     client=FakeClient()
     rendered={'status':'checked','observations':{},'diagnostics':[
         {'code':'SOURCE_COMPARISON_WARNING','severity':'warning','message':'The website echoes the recorded comparison warning.'}]}
-    staged=port.finish(config,client,render_check=lambda r,h:rendered)
+    staged=port.finish(config,client,render_check=lambda *a:rendered)
     assert staged['status']=='staged'
     assert 'WARNING' in staged['report'] and 'Proceeding with this difference' in staged['report']
-    assert any(d['code']=='SOURCE_COMPARISON_WARNING' for d in client.posts[-1][1]['diagnostics'])
+    assert 'diagnostics' not in client.posts[-1][1]
     port.edit_text(config,None,'x=3','x=4')
     assert any(f.kind=='source_warning' for f in port.check(config)['_findings'])
 
@@ -200,7 +241,7 @@ def test_source_warning_does_not_refuse_staging_without_override(config,tmp_path
     port.edit_text(config,None,'Plants need water','Plants need extra water')
     checked=port.check(config)
     assert checked['mustFix']==0 and any(f.kind=='source_warning' for f in checked['_findings'])
-    result=port.finish(config,FakeClient(),render_check=lambda r,h:{'status':'checked','diagnostics':[]})
+    result=port.finish(config,FakeClient(),render_check=lambda *a:{'status':'checked','diagnostics':[]})
     assert result['status']=='staged' and 'WARNING' in result['report']
 
 
@@ -248,26 +289,37 @@ def test_check_includes_compile_problems(config, tmp_path):
     assert "youtube: needs a YouTube video URL." in result["report"]
 
 
-def test_finish_refuses_until_fixed_then_stages_with_bindings(config, tmp_path):
+def test_finish_refuses_until_fixed_then_saves_with_durable_assets(config, tmp_path):
     start(config, tmp_path)
     port.edit_text(config, None, "Plants need water", "Plants need $ water")
     client = FakeClient()
     refused = port.finish(config, client)
     assert refused["status"] == "not staged" and client.posts == []
     port.edit_text(config, None, "Plants need $ water", "Plants need water")
-    result = port.finish(config, client, render_check=lambda r, h: {"status":"checked", "diagnostics": [], "observations": {"imageCount": 1, "loadedImageCount": 1}})
+    result = port.finish(config, client, render_check=lambda *a: {"status": "checked", "diagnostics": [], "observations": {"imageCount": 1, "loadedImageCount": 1}})
     assert result["status"] == "staged", result["report"]
-    assert "Saved copy matches the draft." in result["report"] and "imp1" in result["preview"]
+    assert "Saved copy matches the draft." in result["report"]
+    assert result["editorUrl"] in result["report"] and result["previewUrl"] in result["report"]
+    assert result["contentId"] == "content-1"
     submitted = client.posts[-1][1]
-    assert submitted["preparedImportId"] == "imp1" and submitted["assetBindings"][0]["assetId"] == "kix.a1"
-    assert len(client.puts) == 1
-    again = port.finish(config, client, render_check=lambda r, h: {'status':'checked'})
-    assert again["status"] == "staged" and len(client.puts) == 1 and len(client.posts) == 2
+    assert submitted["destination"] == {"subjectSlug": "s", "unitId": "u", "mode": "create"}
+    assert submitted["contentType"] == "chapter"
+    assert "assetBindings" not in submitted and "preparedImportId" not in submitted and "diagnostics" not in submitted
+    assert submitted["content"]["blocks"][2]["data"]["file"]["url"].startswith("https://firebasestorage.googleapis.com/")
+    assert len(client.asset_uploads) == 1
+    assert not any("imports" in p or "revisions" in p for p, _, _ in client.posts)
+    root, _ = port.resolve_job(config, None)
+    cached_stage = json.loads((root / "server.json").read_text(encoding="utf-8"))
+    assert cached_stage["contentId"] == "content-1"
+    assert cached_stage["contentVersion"] == result["contentVersion"]
+    assert cached_stage["editorUrl"] == "/admin/subjects/s/units/u/chapter/content-1/edit"
+    again = port.finish(config, client, render_check=lambda *a: {"status": "checked"})
+    assert again["status"] == "staged" and len(client.asset_uploads) == 1 and len(client.posts) == 1
 
 
 def test_finish_maps_render_problems_to_draft_lines(config, tmp_path):
     start(config, tmp_path)
-    render = lambda r, h: {"diagnostics": [{"code": "KATEX_RENDER_ERROR", "targetPointer": "/blocks/1/data/text"}]}
+    render = lambda *a: {"diagnostics": [{"code": "KATEX_RENDER_ERROR", "targetPointer": "/blocks/1/data/text"}]}
     result = port.finish(config, FakeClient(), render_check=render)
     assert result["status"] == "staged-with-problems"
     assert "Line 9: A formula does not render." in result["report"]
@@ -275,8 +327,8 @@ def test_finish_maps_render_problems_to_draft_lines(config, tmp_path):
 
 def test_preview_line_numbers_resolve_to_staged_fields(config, tmp_path):
     start(config, tmp_path)
-    port.finish(config, FakeClient(), render_check=lambda r,h:{'status':'checked','diagnostics':[]})
-    assert port.preview_fields(config, None, ['line 9',9]) == ['/blocks/1/data']
+    port.finish(config, FakeClient(), render_check=lambda *a: {'status': 'checked', 'diagnostics': []})
+    assert port.preview_fields(config, None, ['line 9', 9]) == ['/blocks/1/data']
     port.edit_text(config, None, 'Plants need', 'Trees need')
     with pytest.raises(port.PortError, match='changed since staging'):
         port.preview_fields(config, None, ['line 9'])
@@ -284,27 +336,27 @@ def test_preview_line_numbers_resolve_to_staged_fields(config, tmp_path):
 
 def test_wide_source_table_is_disclosed_without_another_stage(config, tmp_path):
     start(config, tmp_path)
-    root,_=port.resolve_job(config,None)
-    original=(root/'draft.md').read_text()
-    table='\n\n| Heading | Value |\n| --- | --- |\n| Text | Data |\n'
-    (root/'reference.md').write_text(original+table)
-    port.write_text(config,None,original+table)
-    rendered={'status':'checked','diagnostics':[
-        {'code':'HORIZONTAL_OVERFLOW','targetPointer':'/','viewport':'mobile'},
-        {'code':'HORIZONTAL_OVERFLOW','targetPointer':'/blocks/3/data','viewport':'mobile'}]}
-    result=port.finish(config,FakeClient(),render_check=lambda r,h:rendered)
-    assert result['status']=='staged',result['report']
+    root, _ = port.resolve_job(config, None)
+    original = (root / 'draft.md').read_text()
+    table = '\n\n| Heading | Value |\n| --- | --- |\n| Text | Data |\n'
+    (root / 'reference.md').write_text(original + table)
+    port.write_text(config, None, original + table)
+    rendered = {'status': 'checked', 'diagnostics': [
+        {'code': 'HORIZONTAL_OVERFLOW', 'targetPointer': '/', 'viewport': 'mobile'},
+        {'code': 'HORIZONTAL_OVERFLOW', 'targetPointer': '/blocks/3/data', 'viewport': 'mobile'}]}
+    result = port.finish(config, FakeClient(), render_check=lambda *a: rendered)
+    assert result['status'] == 'staged', result['report']
     assert 'Layout notes' in result['report'] and 'phone' in result['report']
-    rendered['diagnostics'].append({'code':'IMAGE_LOAD_FAILED','targetPointer':'/'})
-    assert port.finish(config,FakeClient(),render_check=lambda r,h:rendered)['status']=='staged-with-problems'
+    rendered['diagnostics'].append({'code': 'IMAGE_LOAD_FAILED', 'targetPointer': '/'})
+    assert port.finish(config, FakeClient(), render_check=lambda *a: rendered)['status'] == 'staged-with-problems'
 
 
 def test_accept_remaining_stages_and_discloses(config, tmp_path):
     start(config, tmp_path)
     port.edit_text(config, None, "Plants need water", "Plants need extra water")
-    result = port.finish(config, FakeClient(), accept_remaining=True, render_check=lambda r, h: {})
+    result = port.finish(config, FakeClient(), accept_remaining=True, render_check=lambda *a: {})
     assert "WARNING" in result["report"]
-    assert result['status']=='staged-with-problems'
+    assert result['status'] == 'staged-with-problems'
     assert '\nDone.' not in result['report']
 
 
@@ -382,8 +434,8 @@ def test_stale_review_is_rejected_and_report_read_does_not_validate(config, tmp_
 def test_render_evidence_reuse_and_invalidation(config, tmp_path):
     start(config, tmp_path)
     client = FakeClient(); calls = []
-    def render(r, h):
-        calls.append(r)
+    def render(*args):
+        calls.append(args)
         return {'status':'checked', 'diagnostics':[], 'observations':{'imageCount':1,'loadedImageCount':1}}
     first = port.finish(config, client, render_check=render, verification_key='version-one')
     again = port.finish(config, client, render_check=render, verification_key='version-one')
@@ -400,8 +452,8 @@ def test_render_evidence_reuse_and_invalidation(config, tmp_path):
 def test_failed_render_is_always_retryable(config, tmp_path):
     start(config, tmp_path)
     calls = []; client = FakeClient()
-    def render(r, h):
-        calls.append(r)
+    def render(*args):
+        calls.append(args)
         return {'status':'checked','diagnostics':[{'code':'IMAGE_LOAD_FAILED'}]}
     for _ in range(2):
         assert port.finish(config, client, render_check=render, verification_key='same')['status'] == 'staged-with-problems'
@@ -411,8 +463,8 @@ def test_failed_render_is_always_retryable(config, tmp_path):
 def test_unchanged_deterministic_render_failure_is_reused_without_becoming_success(config,tmp_path):
     start(config,tmp_path)
     calls=[];client=FakeClient()
-    def render(r,h):
-        calls.append(r)
+    def render(*args):
+        calls.append(args)
         return {'status':'checked','diagnostics':[{'code':'VISIBLE_MATH_DELIMITER','targetPointer':'/blocks/1/data/text'}]}
     first=port.finish(config,client,render_check=render,verification_key='same')
     second=port.finish(config,client,render_check=render,verification_key='same')
@@ -431,6 +483,110 @@ def test_line_endings_are_normalized_before_writing(config, tmp_path):
 
 def test_missing_browser_verification_is_never_complete(config, tmp_path):
     start(config,tmp_path)
-    result=port.finish(config,FakeClient(),render_check=lambda r,h:{})
+    result=port.finish(config,FakeClient(),render_check=lambda *a:{})
     assert result['status']=='staged-with-problems'
     assert '\nDone.' not in result['report']
+
+
+def test_repeat_save_updates_expected_version_and_detects_concurrent_edits(config, tmp_path):
+    from mcp.server.mcpserver.exceptions import ToolError
+    start(config, tmp_path)
+    client = FakeClient()
+    render = lambda *a: {'status': 'checked', 'diagnostics': [], 'observations': {'imageCount': 1, 'loadedImageCount': 1}}
+    first = port.finish(config, client, render_check=render)
+    assert first['contentVersion'] == 'v2'
+    assert client.posts[0][1]['destination'] == {'subjectSlug': 's', 'unitId': 'u', 'mode': 'create'}
+    assert 'expectedUpdatedAt' not in client.posts[0][1]
+
+    port.edit_text(config, None, 'Plants need water', 'Plants need clean water')
+    second = port.finish(config, client, accept_remaining=True, render_check=render)
+    assert second['contentVersion'] == 'v3'
+    assert client.posts[1][1]['destination'] == {'subjectSlug': 's', 'unitId': 'u', 'contentId': first['contentId'], 'mode': 'update'}
+    assert client.posts[1][1]['expectedUpdatedAt'] == 'v2'
+
+    # External edit while local draft is unchanged is detected on GET readback.
+    client.items[('s', 'u', 'chapter', first['contentId'])]['contentVersion'] = 'v-external'
+    with pytest.raises(port.PortError, match='CONCURRENT_EDIT'):
+        port.finish(config, client, accept_remaining=True, render_check=render)
+
+    # External edit followed by local edit fails on POST expectedUpdatedAt conflict.
+    port.edit_text(config, None, 'Plants need clean water', 'Plants need fresh water')
+    with pytest.raises(ToolError, match='CONTENT_CONFLICT'):
+        port.finish(config, client, accept_remaining=True, render_check=render)
+
+
+def test_update_existing_human_article_uses_get_content_version(config, tmp_path):
+    existing = {
+        ('s', 'u', 'chapter', 'human-article-1'): {
+            'contentId': 'human-article-1',
+            'contentType': 'chapter',
+            'destination': {'subjectSlug': 's', 'unitId': 'u', 'contentId': 'human-article-1', 'mode': 'update'},
+            'editorUrl': '/admin/subjects/s/units/u/chapter/human-article-1/edit',
+            'previewUrl': '/s/u/human-article-1',
+            'contentVersion': 'human-ver-9',
+            'content': {'time': 1, 'version': '2.30.2', 'blocks': []},
+            'metadata': {'title': 'Old Title'},
+        }
+    }
+    client = FakeClient(existing=existing)
+    port.start(config, snapshot=snapshot(tmp_path), content_type='article',
+               destination={'subjectSlug': 's', 'unitId': 'u', 'mode': 'update', 'contentId': 'human-article-1'})
+    result = port.finish(config, client, render_check=lambda *a: {'status': 'checked', 'diagnostics': [], 'observations': {'imageCount': 1, 'loadedImageCount': 1}})
+    assert result['status'] == 'staged'
+    assert result['contentId'] == 'human-article-1'
+    assert client.gets[0].startswith('/api/mcp/v1/content?')
+    posted = client.posts[0][1]
+    assert posted['destination'] == {'subjectSlug': 's', 'unitId': 'u', 'contentId': 'human-article-1', 'mode': 'update'}
+    assert posted['expectedUpdatedAt'] == 'human-ver-9'
+    assert 'isImport' not in posted['content'] and 'importId' not in posted['content']
+
+
+def test_start_port_update_and_recheck_preview_use_plain_content_api(config, tmp_path, monkeypatch):
+    from fivehive_mcp import server
+    existing = {
+        ('porting', 'localimports', 'chapter', 'existing-7'): {
+            'contentId': 'existing-7',
+            'contentType': 'chapter',
+            'destination': {'subjectSlug': 'porting', 'unitId': 'localimports', 'contentId': 'existing-7', 'mode': 'update'},
+            'editorUrl': '/admin/subjects/porting/units/localimports/chapter/existing-7/edit',
+            'previewUrl': '/porting/localimports/existing-7',
+            'contentVersion': 'ver-existing',
+            'content': {'time': 1, 'version': '2.30.2', 'blocks': []},
+            'metadata': {'title': 'Existing'},
+        }
+    }
+    fake = FakeClient(existing=existing)
+    fake.get_destinations = lambda: {'destinations': [{'id': 'porting', 'title': 'Porting', 'units': [{'id': 'localimports', 'title': 'Local'}]}]}
+    orig_get = fake.get
+    def get_with_destinations(path):
+        if path == '/api/mcp/v1/destinations':
+            return fake.get_destinations()
+        return orig_get(path)
+    fake.get = get_with_destinations
+
+    snap = snapshot(tmp_path)
+    monkeypatch.setattr(server, 'config', config)
+    monkeypatch.setattr(server, 'WebsiteClient', lambda _: fake)
+    monkeypatch.setattr(server, '_resolve_destination', lambda c, s, u: {'subjectSlug': 'porting', 'unitId': 'localimports', 'mode': 'create'})
+    monkeypatch.setattr(server, 'snapshot_from_document', lambda *a, **kw: snap)
+    fake_doc = {'documentId': 'doc', 'tabs': [{'tabProperties': {'tabId': 't', 'title': 'Tab'}, 'documentTab': {'body': {'content': []}}}]}
+
+    started = server.start_port('porting', 'localimports', google_doc=fake_doc, content_id='existing-7')
+    assert started['resolvedDestination'] == {'subjectSlug': 'porting', 'unitId': 'localimports', 'mode': 'update', 'contentId': 'existing-7'}
+
+    recheck_calls = []
+    def fake_check_content(cfg, client, subject_slug, unit_id, content_type, content_id, expected_version=None, screenshot_path=None, field_pointers=None):
+        recheck_calls.append((subject_slug, unit_id, content_type, content_id, expected_version, field_pointers))
+        return {'status': 'checked', 'diagnostics': [], 'observations': {'imageCount': 1, 'loadedImageCount': 1}}
+
+    monkeypatch.setattr(server, 'check_content', fake_check_content)
+    report_text = server.finish_port(job=started['job'])
+    assert 'Editor: http://localhost:3000/admin/subjects/porting/units/localimports/chapter/existing-7/edit' in report_text
+    assert 'Published preview URL: http://localhost:3000/porting/localimports/existing-7' in report_text
+    assert fake.posts[0][1]['expectedUpdatedAt'] == 'ver-existing'
+
+    rechecked = server.recheck_port_preview(['line 9'], job=started['job'])
+    assert rechecked['status'] == 'checked'
+    assert len(recheck_calls) == 2
+    assert recheck_calls[-1][:4] == ('porting', 'localimports', 'chapter', 'existing-7')
+    assert recheck_calls[-1][5] == ['/blocks/1/data']

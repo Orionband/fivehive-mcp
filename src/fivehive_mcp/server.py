@@ -19,7 +19,7 @@ from .credentials import delete_secret, load_secret, save_secret
 from .resource_files import resource_text
 from .assets import MAX_SOURCE_BYTES, prepare_image_upload
 from .quality import CONTRACT_VERSION, repair_candidates, pointer_get, finding, unique_findings
-from .browser import check_revision, doctor as run_doctor
+from .browser import check_content, check_revision, doctor as run_doctor
 from .scaffold import scaffold
 from .sections import review_node, append_section, DEFAULT_SECTION_NODES, DEFAULT_SECTION_CHARACTERS
 from . import port
@@ -836,7 +836,7 @@ def _saved_source_document(value):
 def start_port(subject: str, unit: str, docx_path: str | None = None, google_doc: dict | None = None,
                tab: str | None = None, content_type: str = "article", title: str | None = None,
                source_url: str | None = None, source_file: dict | None = None, source_job: str | None = None,
-               time_minutes: float | None = None) -> dict:
+               time_minutes: float | None = None, content_id: str | None = None) -> dict:
     """Start porting one document (or one tab) and get an editable draft file.
 
     Download Google Docs through the Drive connector's fetch with
@@ -855,9 +855,18 @@ def start_port(subject: str, unit: str, docx_path: str | None = None, google_doc
     criteria. Use read_port_source/copy_port_source for long supplied fields;
     keep bundled visual options in their original figure with source labels;
     do not crop or split them unless the user explicitly requests it.
+    Pass content_id to update an existing website article, test, or FRQ.
     """
     client = WebsiteClient(config)
     destination = _resolve_destination(client, subject, unit)
+    expected_updated_at = None
+    if content_id:
+        mapped_type = port.CONTENT_TYPES.get(content_type)
+        if not mapped_type:
+            raise ToolError('content_type must be "article", "mcq-set" or "frq-set".')
+        existing = client.get(port._content_query(destination["subjectSlug"], destination["unitId"], mapped_type, content_id))
+        expected_updated_at = existing.get("contentVersion")
+        destination = {**destination, "mode": "update", "contentId": existing.get("contentId") or content_id}
     if source_job:
         if docx_path or source_file:
             raise ToolError('Use the cached DOCX with source_job, or supply a new file without source_job.')
@@ -914,9 +923,12 @@ def start_port(subject: str, unit: str, docx_path: str | None = None, google_doc
     source_root, source_state = _port_call(port.resolve_job, config, result['job'])
     if google_doc:
         (source_root/'source-document.json').write_text(json.dumps(_saved_source_document(google_doc),ensure_ascii=False),encoding='utf-8')
-    if path:
-        source_state['sourcePath'] = str(path.resolve())
-        port._write_json(source_root/'job.json',source_state)
+    if path or expected_updated_at is not None:
+        if path:
+            source_state['sourcePath'] = str(path.resolve())
+        if expected_updated_at is not None:
+            source_state['expectedUpdatedAt'] = expected_updated_at
+        port._write_json(source_root/'job.json', source_state)
     result['sourceReuse'] = 'For another tab of this same snapshot, pass source_job with this job and the exact next tab title. Do not fetch or resend the full document again.'
     if path:
         result["sourcePath"] = str(path.resolve())
@@ -1065,33 +1077,48 @@ def review_port_findings(findings: list[FindingReview], job: str | None = None) 
 
 @mcp.tool()
 def recheck_port_preview(fields: list[str | int], job: str | None = None) -> dict:
-    """Inspect staged field pointers or draft line numbers (53 or 'line 53') at desktop/phone widths. Line numbers must refer to the unchanged staged draft. Does not stage edits or establish complete coverage."""
+    """Inspect saved field pointers or draft line numbers (53 or 'line 53') at desktop/phone widths. Line numbers must refer to the unchanged saved draft. Does not save edits or establish complete coverage."""
     if not fields or len(fields)>100:
         raise ToolError('Choose between one and 100 field pointers from the current rendered findings.')
     root, state = _port_call(port.resolve_job, config, job)
-    if not state.get('revisionId'):
-        raise ToolError('This draft has not been staged. Finish authoring and local corrections, then call finish_port.')
+    staged = port._read_json(root / 'server.json', {})
+    content_id = staged.get('contentId') or state.get('contentId')
+    if not content_id and not state.get('revisionId'):
+        raise ToolError('This draft has not been saved yet. Finish authoring and local corrections, then call finish_port.')
     pointers=_port_call(port.preview_fields, config, job, fields)
     screenshot=root/'preview-fields.png'
     screenshot.unlink(missing_ok=True)
-    result=check_revision(config, WebsiteClient(config), state['revisionId'], screenshot_path=screenshot, field_pointers=pointers)
+    if content_id:
+        dest = staged.get('destination') or state.get('destination') or {}
+        content_type = staged.get('contentType') or port.CONTENT_TYPES[state['contentType']]
+        result = check_content(
+            config, WebsiteClient(config),
+            dest['subjectSlug'], dest['unitId'], content_type, content_id,
+            expected_version=staged.get('contentVersion') or state.get('contentVersion'),
+            screenshot_path=screenshot, field_pointers=pointers,
+        )
+    else:
+        result = check_revision(config, WebsiteClient(config), state['revisionId'], screenshot_path=screenshot, field_pointers=pointers)
     if screenshot.exists():result['screenshotPath']=str(screenshot)
-    result['inspectionNote']='This check uses the authenticated revision preview; no dashboard sign-in is needed. Inspect screenshotPath with your image-view tool. Missing words are listed in each finding.'
+    result['inspectionNote']='This check uses the tool-only preview session; no dashboard sign-in is needed. Inspect screenshotPath with your image-view tool. Missing words are listed in each finding.'
     return result
 
 
 @mcp.tool()
 def finish_port(accept_remaining: bool = False, job: str | None = None, force_render: bool = False) -> str:
-    """Stage the draft privately, upload images, check the rendered page and return the preview link.
+    """Save the draft as a nonpublic website document, upload images, check the rendered page and return editor/preview links.
 
     Refuses while check_port still lists items to fix. Set accept_remaining only
-    when the user agreed to stage with those items unresolved. Such a preview is
+    when the user agreed to save with those items unresolved. Such a draft is
     incomplete. Successful unchanged verification is reused; force_render retries
     the browser explicitly. Failed image/render checks are always retryable.
     """
     root, _ = _port_call(port.resolve_job, config, job)
     client = WebsiteClient(config)
-    render = lambda revision_id, revision_hash: check_revision(config, client, revision_id, revision_hash, root / "preview.png")
+    render = lambda subject_slug, unit_id, content_type, content_id, content_version: check_content(
+        config, client, subject_slug, unit_id, content_type, content_id,
+        expected_version=content_version, screenshot_path=root / "preview.png",
+    )
     try:
         from .browser import verification_context
         result = _port_call(port.finish, config, client, job, accept_remaining, render,
@@ -1099,7 +1126,7 @@ def finish_port(accept_remaining: bool = False, job: str | None = None, force_re
     except ToolError:
         raise
     except Exception as error:
-        raise ToolError(f"Staging failed ({_error_text(error)}). Nothing was published. Read port_status and resolve the reported dependency before retrying; use doctor for a connection or server failure.") from None
+        raise ToolError(f"Save failed ({_error_text(error)}). Nothing was published. Read port_status and resolve the reported dependency before retrying; use doctor for a connection or server failure.") from None
     return result["report"]
 
 

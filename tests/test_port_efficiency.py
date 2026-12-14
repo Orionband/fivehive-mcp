@@ -124,4 +124,4 @@ def test_review_notes_do_not_repeat_rendering_unchanged_content(tmp_path):
     second=port.finish(c,client,r['job'],render_check=render,verification_key='renderer-one')
     assert first['status']=='staged' and second['reusedRender']
     assert len(calls)==1
-    assert any('Explicitly disclose' in d['message'] for _,payload,_ in client.posts if 'diagnostics' in payload for d in payload['diagnostics'])
+    assert 'Explicitly disclose' in second['report']

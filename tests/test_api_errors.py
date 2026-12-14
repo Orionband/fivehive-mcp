@@ -19,3 +19,12 @@ def test_unstructured_server_failure_is_actionable_without_exposing_html():
         checked_json(httpx.Response(500, text="<html>private internal details</html>"))
     assert "HTTP 500" in str(error.value)
     assert "private internal details" not in str(error.value)
+
+
+def test_content_conflict_error_gives_version_recovery_guidance():
+    response = httpx.Response(409, json={"error": {"code": "CONTENT_CONFLICT", "message": "secret"}, "requestId": "req-409"})
+    with pytest.raises(ToolError) as error:
+        checked_json(response)
+    assert "CONTENT_CONFLICT" in str(error.value)
+    assert "contentVersion" in str(error.value)
+    assert "secret" not in str(error.value)

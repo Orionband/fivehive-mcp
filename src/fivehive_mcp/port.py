@@ -18,11 +18,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import httpx
 
-from .artifacts import readback_matches
 from .assets import MAX_SOURCE_BYTES, prepare_image_upload
 from .fhm.autofix import autofix_text, describe
 from .fhm.katex_check import render_findings
@@ -644,14 +643,37 @@ def _mime(data: bytes, hint: str | None) -> str:
     return mime
 
 
-def _upload_images(config, client, root: Path, job: dict, import_id: str) -> dict:
+def _content_query(subject_slug: str, unit_id: str, content_type: str, content_id: str) -> str:
+    return "/api/mcp/v1/content?" + urlencode({
+        "subjectSlug": subject_slug,
+        "unitId": unit_id,
+        "contentType": content_type,
+        "contentId": content_id,
+    })
+
+
+def _website_url(config, path_or_url: str | None) -> str | None:
+    if not path_or_url:
+        return None
+    if path_or_url.startswith(("http://", "https://")):
+        return path_or_url
+    base = config.website_base_url.rstrip("/")
+    return base + (path_or_url if path_or_url.startswith("/") else "/" + path_or_url)
+
+
+def _upload_images(config, client, root: Path, job: dict, _unused: str | None = None) -> dict:
     """Upload every source image once; returns n -> websiteAsset (cached in assets.json)."""
     cache_path = root / "assets.json"
     cache = _read_json(cache_path, {})
-    if cache.get("importId") != import_id:
-        cache = {"importId": import_id, "images": {}}
+    if cache.get("version") != "content-assets-1":
+        cache = {"version": "content-assets-1", "images": {}}
     snapshot = _read_json(root / "source.json", {})
-    todo = [i for i in job.get("images", []) if str(i["n"]) not in cache["images"]]
+    # Old uploads depended on revision-only routes. Re-upload original bytes
+    # to ordinary Storage before reusing a saved local job.
+    for key, upload in list(cache["images"].items()):
+        if "/api/mcp/v1/assets/" in str(upload.get("url", "")):
+            del cache["images"][key]
+    todo = [i for i in job.get("images", []) if not (cache["images"].get(str(i["n"])) or {}).get("url")]
     # A port may outlive its signed Google URLs or lose a temporary image
     # cache. Recover original bytes from its already-downloaded DOCX here;
     # restarting the authored port cannot improve those URLs.
@@ -691,13 +713,13 @@ def _upload_images(config, client, root: Path, job: dict, import_id: str) -> dic
             asset['_imageDir'] = snapshot.get('imageDir')
         data = _source_bytes(root, asset)
         upload_bytes, upload_type, dimensions, transformation = prepare_image_upload(data, _mime(data, asset.get("mimeType")))
-        safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", image["assetId"])
-        uploaded = client.put_bytes(f"/api/mcp/v1/imports/{import_id}/assets/{safe_id}", upload_bytes, upload_type)
+        uploaded = client.post_bytes("/api/mcp/v1/content/assets", upload_bytes, upload_type)
+        if not isinstance(uploaded, dict) or not uploaded.get("url"):
+            raise PortError(f"Image {image['n']} upload did not return a durable URL.")
+        uploaded = dict(uploaded)
         uploaded["dimensions"] = list(dimensions)
         if transformation:
             uploaded["transformation"] = transformation
-        uploaded["url"] = f"/api/mcp/v1/assets/{safe_id}?revisionId={import_id}"
-        uploaded["assetId"] = safe_id
         return image["n"], uploaded
 
     if todo:
@@ -825,11 +847,7 @@ def finish(config, client, job_id=None, accept_remaining: bool = False, render_c
 
     staging_path = root / "server.json"
     staging = _read_json(staging_path, {})
-    if not staging.get("importId"):
-        staging = client.post("/api/mcp/v1/imports/prepare", {"artifactId": job["jobId"], "destination": job["destination"]}, f"prepare-{job['jobId']}")
-        _write_json(staging_path, staging)
-    import_id = staging["importId"]
-    uploads = _upload_images(config, client, root, job, import_id)
+    uploads = _upload_images(config, client, root, job)
 
     _, compiled = compile_document(text, lambda n: uploads.get(n, {}).get("url", ""))
     blocking = [p for p in compiled.problems if p.kind == "must_fix"]
@@ -841,73 +859,144 @@ def finish(config, client, job_id=None, accept_remaining: bool = False, render_c
         lines = {(_draft_line(d.get("targetPointer", ""), compiled.block_lines) or 0, d.get("message", "")) for d in schema_errors}
         return {"status": "not staged", "report": "The compiled page failed the website's format rules:\n" + "\n".join(f"- Line {l}: {m}" for l, m in sorted(lines)[:20])}
 
-    bindings = []
+    image_refs = []
     for image in compiled.images:
         uploaded = uploads.get(image["n"])
         if uploaded:
-            bindings.append({"assetId": uploaded["assetId"], "targetPointer": image["pointer"], "websiteAsset": uploaded})
+            image_refs.append({"targetPointer": image["pointer"], "sha256": uploaded.get("sha256"), "url": uploaded.get("url")})
     accepted = [f"Line {f.line}: {f.message}" for f in must]
-    diagnostics = [{"code": "ACCEPTED_BY_AGENT", "severity": "warning", "message": m} for m in accepted]
-    source_warnings=[]
-    for finding,review in checked.get('_sourceWarnings',[]):
-        message=f'Line {finding.line}: {finding.message}'
+    source_warnings = []
+    for finding, review in checked.get('_sourceWarnings', []):
+        message = f'Line {finding.line}: {finding.message}'
         if review:
-            message+=f' Reviewed as {review["classification"]}: {review["reason"]}'
+            message += f' Reviewed as {review["classification"]}: {review["reason"]}'
         else:
-            message+=' Not reviewed; source fidelity is unresolved.'
+            message += ' Not reviewed; source fidelity is unresolved.'
         source_warnings.append(message)
-        diagnostics.append({'code':'SOURCE_COMPARISON_WARNING','severity':'warning','message':message})
-    payload = {"artifactId": job["jobId"], "contentType": content_type, "content": content, "metadata": compiled.metadata,
-               "destination": job["destination"], "assetBindings": bindings, "sourceMap": [], "resolutions": [], "diagnostics": diagnostics}
-    # Hash before stamping the save time so an unchanged draft reuses its staged revision.
-    payload_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-    reuse = bool(staging.get("revisionId")) and staging.get("payloadHash") == payload_hash
+
+    base_dest = dict(job.get("destination") or {})
+    subject_slug = base_dest.get("subjectSlug", "")
+    unit_id = base_dest.get("unitId", "")
+    if staging.get("contentId"):
+        mode = "update"
+        content_id = staging["contentId"]
+        expected_updated_at = staging.get("contentVersion")
+    elif base_dest.get("mode") == "update" and base_dest.get("contentId"):
+        mode = "update"
+        content_id = base_dest["contentId"]
+        expected_updated_at = job.get("expectedUpdatedAt")
+    else:
+        mode = "create"
+        content_id = base_dest.get("contentId")
+        expected_updated_at = None
+
+    dest_payload = {"subjectSlug": subject_slug, "unitId": unit_id, "mode": mode}
+    if content_id:
+        dest_payload["contentId"] = content_id
+
+    post_metadata = {"title": compiled.metadata.get("title", "")}
+    if compiled.metadata.get("author"):
+        post_metadata["author"] = compiled.metadata["author"]
+
+    # Hash before stamping the save time so an unchanged draft reuses its cached save.
+    hash_input = {
+        "contentType": content_type,
+        "subjectSlug": subject_slug,
+        "unitId": unit_id,
+        "metadata": post_metadata,
+        "content": content,
+    }
+    payload_hash = hashlib.sha256(json.dumps(hash_input, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    reuse = bool(staging.get("contentId")) and staging.get("payloadHash") == payload_hash
     if content_type == "chapter":
         content["time"] = staging.get("contentTime") if reuse else int(time.time() * 1000)
-    payload["reviewedArtifactHash"] = "sha256:" + payload_hash
     key = "port-" + payload_hash[:40]
     if reuse:
-        result = {k: staging[k] for k in ("importId", "revisionId", "revisionHash", "previewUrl") if k in staging}
-    elif staging.get("revisionId"):
-        payload["expectedRevisionId"] = staging["revisionId"]
-        result = client.post(f"/api/mcp/v1/imports/{import_id}/revisions", payload, key)
+        result = {k: staging[k] for k in ("contentId", "contentType", "destination", "editorUrl", "previewUrl", "contentVersion") if k in staging}
     else:
-        payload["preparedImportId"] = import_id
-        result = client.post("/api/mcp/v1/imports", payload, key)
-    staging.update(result)
-    staging["payloadHash"] = payload_hash
-    staging["contentTime"] = content.get("time")
-    staging['draftHash'] = hashlib.sha256(text.encode()).hexdigest()
-    staging['blockLines'] = compiled.block_lines
-    staging['contentType'] = content_type
-    _write_json(staging_path, staging)
+        if mode == "update" and expected_updated_at is None:
+            existing = client.get(_content_query(subject_slug, unit_id, content_type, content_id))
+            expected_updated_at = existing.get("contentVersion")
+            if not expected_updated_at:
+                raise PortError("Existing website content did not return contentVersion; cannot safely update without concurrency protection.")
+        payload = {
+            "contentType": content_type,
+            "destination": dest_payload,
+            "metadata": post_metadata,
+            "content": content,
+        }
+        if expected_updated_at is not None:
+            payload["expectedUpdatedAt"] = expected_updated_at
+        result = client.post("/api/mcp/v1/content", payload, key)
 
-    render_check = render_check or (lambda revision_id, revision_hash: {})
+    saved_content_id = result.get("contentId") or content_id
+    saved_dest = result.get("destination") or dest_payload
+    saved_subject = saved_dest.get("subjectSlug", subject_slug)
+    saved_unit = saved_dest.get("unitId", unit_id)
+    saved_type = result.get("contentType", content_type)
+    if not reuse:
+        staging.update({
+            "contentId": saved_content_id,
+            "contentType": saved_type,
+            "destination": {
+                "subjectSlug": saved_subject,
+                "unitId": saved_unit,
+                "contentId": saved_content_id,
+                "mode": "update",
+            },
+            "editorUrl": result.get("editorUrl"),
+            "previewUrl": result.get("previewUrl"),
+            "contentVersion": result.get("contentVersion"),
+            "payloadHash": payload_hash,
+            "contentTime": content.get("time"),
+            "draftHash": hashlib.sha256(text.encode()).hexdigest(),
+            "blockLines": compiled.block_lines,
+        })
+        _write_json(staging_path, staging)
+
+    render_check = render_check or (lambda s, u, t, cid, ver: {})
     try:
-        saved = client.get(f"/api/mcp/v1/revisions/{result['revisionId']}")
-        saved_content = saved.get("revision", {}).get("content")
-        readback_ok = readback_matches(content, saved_content, bindings, import_id, result["revisionId"])
+        saved = client.get(_content_query(saved_subject, saved_unit, saved_type, saved_content_id))
+        saved_content = saved.get("content")
+        saved_version = saved.get("contentVersion")
+        expected_version = result.get("contentVersion")
+        if saved_version is not None and expected_version is not None and saved_version != expected_version:
+            raise PortError(
+                f"CONCURRENT_EDIT: The saved content ({saved_content_id}) was modified externally "
+                f"(expected version {expected_version}, found {saved_version}). "
+                "Inspect the current website content before saving again."
+            )
+        if saved.get("editorUrl"):
+            result["editorUrl"] = saved["editorUrl"]
+            staging["editorUrl"] = saved["editorUrl"]
+        if saved.get("previewUrl"):
+            result["previewUrl"] = saved["previewUrl"]
+            staging["previewUrl"] = saved["previewUrl"]
+        readback_ok = (saved_content == content)
+    except PortError:
+        raise
     except Exception:
         saved_content, readback_ok = None, False
-    context = verification_key(saved_content, bindings) if callable(verification_key) and readback_ok else (verification_key if not callable(verification_key) else None)
-    # Review notes change the saved revision, but do not change its rendered
-    # content. Readback still verifies every new revision; only visual evidence
-    # may be reused when content, assets, renderer and viewport context match.
-    visual_content=json.loads(json.dumps(saved_content)) if readback_ok else None
-    if content_type=='chapter' and visual_content:visual_content.pop('time',None)
+    context = verification_key(saved_content, image_refs) if callable(verification_key) and readback_ok else (verification_key if not callable(verification_key) else None)
+    # Review notes change local disclosures, but do not change rendered content.
+    # Readback still verifies every save; only visual evidence may be reused
+    # when content, assets, renderer and viewport context match.
+    visual_content = json.loads(json.dumps(saved_content)) if readback_ok else None
+    if content_type == 'chapter' and visual_content:
+        visual_content.pop('time', None)
     if visual_content:
         from .quality import pointer_get
-        for binding in bindings:
-            parent,leaf=binding['targetPointer'].rsplit('/',1)
-            target=pointer_get(visual_content,parent)
-            target[int(leaf) if isinstance(target,list) else leaf]='verified-asset:'+binding['assetId']
+        for ref in image_refs:
+            parent, leaf = ref['targetPointer'].rsplit('/', 1)
+            target = pointer_get(visual_content, parent)
+            target[int(leaf) if isinstance(target, list) else leaf] = 'verified-asset:' + (ref.get('sha256') or ref.get('url') or '')
     evidence_key = hashlib.sha256(json.dumps([visual_content, compiled.metadata, context], sort_keys=True).encode()).hexdigest() if context else None
-    cached = _read_json(root/'render-evidence.json', {})
+    cached = _read_json(root / 'render-evidence.json', {})
     reused_render = bool(not force_render and evidence_key and cached.get('key') == evidence_key)
-    rendered = dict(cached['result']) if reused_render else (render_check(result["revisionId"], result.get("revisionHash")) or {})
+    rendered = dict(cached['result']) if reused_render else (render_check(saved_subject, saved_unit, saved_type, saved_content_id, result.get("contentVersion")) or {})
     if reused_render:
-        rendered.update(revisionId=result['revisionId'],revisionHash=result.get('revisionHash'))
-        rendered['diagnostics']=[d for d in rendered.get('diagnostics',[]) if d.get('code')!='SOURCE_COMPARISON_WARNING']
+        rendered.update(contentId=saved_content_id, contentVersion=result.get("contentVersion"))
+        rendered['diagnostics'] = [d for d in rendered.get('diagnostics', []) if d.get('code') != 'SOURCE_COMPARISON_WARNING']
     if (rendered.get('status') != 'checked' or rendered.get('coverage','full') != 'full') and not rendered.get('diagnostics'):
         rendered = {**rendered, 'diagnostics':[{'code':'RENDER_CHECK_UNAVAILABLE','targetPointer':'/'}]}
     layout_notes = _layout_notices(rendered, content)
@@ -939,9 +1028,13 @@ def finish(config, client, job_id=None, accept_remaining: bool = False, render_c
             problems.append((f"Line {line}: " if line else "") + message + f' [field: {pointer}]')
     problems = list(dict.fromkeys(problems))
     obs = rendered.get("observations") or {}
-    base = config.website_base_url.rstrip("/")
-    link = base + result.get("previewUrl", f"/admin/imports/{import_id}?revisionId={result['revisionId']}")
-    lines = [f"Staged privately (not published). Preview: {link}"]
+    editor_link = _website_url(config, result.get("editorUrl") or staging.get("editorUrl"))
+    preview_link = _website_url(config, result.get("previewUrl") or staging.get("previewUrl"))
+    lines = ["Saved as nonpublic draft (not published)."]
+    if editor_link:
+        lines.append(f"Editor: {editor_link}")
+    if preview_link:
+        lines.append(f"Published preview URL: {preview_link}")
     if obs:
         lines.append(f"Rendered check: {obs.get('loadedImageCount', 0)}/{obs.get('imageCount', 0)} images loaded, "
                      f"{obs.get('renderedMathCount', 0)} formulas rendered, {obs.get('mathErrorCount', 0)} formula errors, "
@@ -965,16 +1058,27 @@ def finish(config, client, job_id=None, accept_remaining: bool = False, render_c
     if checked.get('reviewed'):
         lines.append(f"{checked['reviewed']} source limitation(s) or false positive(s) already reviewed for this content; see check-report.txt for the evidence.")
     if not problems and readback_ok and not accepted and not checked['askUser'] and not source_warnings:
-        lines.append("Done. Tell the user the preview link and anything listed above. Publishing happens in the dashboard.")
+        lines.append("Done. Tell the user the editor link (and the published preview URL once published) and anything listed above. Publishing happens in the dashboard.")
     job["state"] = "staged" if not problems and readback_ok and not accepted else "staged-with-problems"
-    job["revisionId"] = result["revisionId"]
-    job["previewUrl"] = link
+    job["contentId"] = saved_content_id
+    job["contentVersion"] = result.get("contentVersion")
+    job["editorUrl"] = editor_link
+    job["previewUrl"] = preview_link
     job['sourceWarningCount']=len(source_warnings)
     _record(root, job, "finished", seconds=round(time.perf_counter() - started, 1), problems=len(problems), reusedRender=reused_render)
     text_report = "\n".join(lines)
     (root/'finish-report.txt').write_text(text_report,encoding='utf-8')
-    return {"status": job["state"], "preview": link, "report": text_report, "reusedRender":reused_render,
-            "seconds": round(time.perf_counter() - started, 1)}
+    return {
+        "status": job["state"],
+        "contentId": saved_content_id,
+        "contentVersion": result.get("contentVersion"),
+        "editorUrl": editor_link,
+        "previewUrl": preview_link,
+        "preview": preview_link or editor_link,
+        "report": text_report,
+        "reusedRender": reused_render,
+        "seconds": round(time.perf_counter() - started, 1),
+    }
 
 
 # ---------------------------------------------------------------- status
@@ -985,7 +1089,8 @@ def status(config, job_id=None) -> dict:
         for path in sorted(ports_root(config).iterdir()):
             job = _read_json(path / "job.json")
             if job:
-                jobs.append({"job": job["jobId"], "created": job["createdAt"], "type": job["contentType"], "state": job.get("state"), "preview": job.get("previewUrl")})
+                jobs.append({"job": job["jobId"], "created": job["createdAt"], "type": job["contentType"], "state": job.get("state"),
+                             "contentId": job.get("contentId"), "editorUrl": job.get("editorUrl"), "preview": job.get("previewUrl")})
         jobs.sort(key=lambda j: j["created"], reverse=True)
         return {"jobs": jobs[:10]}
     root, job = resolve_job(config, job_id)
@@ -996,6 +1101,8 @@ def status(config, job_id=None) -> dict:
         last = datetime.fromisoformat(events[-1]["at"])
         elapsed = round((last - first).total_seconds())
     return {"job": job["jobId"], "state": job.get("state"), "draft": str(root / "draft.md"), "type": job["contentType"],
-            "checks": job.get("checks", 0), "finishes": job.get("finishes", 0), "preview": job.get("previewUrl"),
+            "checks": job.get("checks", 0), "finishes": job.get("finishes", 0),
+            "contentId": job.get("contentId"), "contentVersion": job.get("contentVersion"),
+            "editorUrl": job.get("editorUrl"), "preview": job.get("previewUrl"),
             "secondsFromStartToLastStep": elapsed,
             "elapsedScope":"Successful source import to last recorded step; excludes initial fetching/setup and final reporting."}

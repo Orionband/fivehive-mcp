@@ -3,12 +3,10 @@ from types import SimpleNamespace
 
 
 def test_math_tables_do_not_join_words_but_missing_cell_text_is_detected():
-    import ast,inspect
     import pytest
     from playwright.sync_api import sync_playwright
     from fivehive_mcp import browser
-    tree=ast.parse(inspect.getsource(browser.check_revision))
-    script=next(n.value.value for n in ast.walk(tree) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='observation_script' for t in n.targets))
+    script = browser.OBSERVATION_SCRIPT
     raw='<table><thead><tr><th>Color</th><th>Rate</th></tr></thead><tbody><tr><td>Blue</td><td>$@32$</td></tr><tr><td>Green</td><td>$@4$</td></tr></tbody></table>'
     with sync_playwright() as p:
         try:instance=p.chromium.launch(headless=True)
@@ -74,13 +72,10 @@ def test_failed_asset_never_reuses_previous_success(monkeypatch):
 
 
 def test_actual_dom_observer_distinguishes_scrolling_from_clipping():
-    import ast
-    import inspect
     import pytest
     from playwright.sync_api import sync_playwright
     from fivehive_mcp import browser
-    tree=ast.parse(inspect.getsource(browser.check_revision))
-    script=next(n.value.value for n in ast.walk(tree) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='observation_script' for t in n.targets))
+    script = browser.OBSERVATION_SCRIPT
     with sync_playwright() as p:
         try: instance=p.chromium.launch(headless=True)
         except Exception: pytest.skip('Install Chromium to run actual DOM checks')
@@ -107,3 +102,114 @@ def test_actual_dom_observer_distinguishes_scrolling_from_clipping():
             assert browser._observe(page,script,[],['/last/value'])['mathErrorCount'] == scoped['mathErrorCount']
             assert browser._observe(page,script,[],['/missing'])['failures'][0]['code']=='PREVIEW_FIELD_NOT_FOUND'
         finally: instance.close()
+
+
+def test_check_content_uses_preview_session_and_plain_content_readback(tmp_path, monkeypatch):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from urllib.parse import parse_qs, urlsplit
+    import pytest
+    from playwright.sync_api import sync_playwright
+    from fivehive_mcp import browser
+
+    with sync_playwright() as p:
+        try:
+            b = p.chromium.launch(headless=True)
+            b.close()
+        except Exception:
+            pytest.skip('Install Chromium to run actual DOM checks')
+
+    requests = []
+    saved_doc = {
+        'contentId': 'c1',
+        'contentType': 'chapter',
+        'destination': {'subjectSlug': 'chem', 'unitId': 'u1', 'contentId': 'c1', 'mode': 'update'},
+        'editorUrl': '/admin/subjects/chem/units/u1/chapters/c1',
+        'previewUrl': '/chem/u1/c1',
+        'contentVersion': 'ver-1',
+        'metadata': {'title': 'Sample'},
+        'content': {'time': 1, 'version': '2.30.2', 'blocks': [{'id': 'p1', 'type': 'paragraph', 'data': {'text': 'Plants grow tall.'}}]},
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length', 0))
+            body = json.loads(self.rfile.read(length).decode('utf-8')) if length else {}
+            requests.append(('POST', self.path, body))
+            if self.path == '/api/mcp/v1/content/preview-session':
+                payload = json.dumps({'url': '/mcp-preview/tool-token-123', 'expiresAt': '2030-01-01T00:00:00Z'}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self):
+            requests.append(('GET', self.path, None))
+            if self.path.startswith('/api/mcp/v1/content?'):
+                qs = parse_qs(urlsplit(self.path).query)
+                assert qs == {'subjectSlug': ['chem'], 'unitId': ['u1'], 'contentType': ['chapter'], 'contentId': ['c1']}
+                payload = json.dumps(saved_doc).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if self.path == '/mcp-preview/tool-token-123':
+                html = ('<!doctype html><html><body>'
+                        '<section data-mcp-preview data-preview-ready="true" data-content-id="c1">'
+                        '<p data-mcp-field="/blocks/0/data/text">Plants grow tall.</p>'
+                        '</section></body></html>').encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html')
+                self.send_header('Content-Length', str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = HTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f'http://127.0.0.1:{server.server_port}'
+        monkeypatch.setattr(browser, 'capabilities', lambda _: {'qualityVersion': browser.CONTRACT_VERSION, 'contentPreview': True, 'rendererVersion': 'r1'})
+        config = SimpleNamespace(website_base_url=base)
+        client = SimpleNamespace(_headers=lambda: {'Authorization': 'Bearer test-token'})
+        screenshot = tmp_path / 'preview.png'
+        result = browser.check_content(config, client, 'chem', 'u1', 'chapter', 'c1', expected_version='ver-1', screenshot_path=screenshot)
+        assert result['status'] == 'checked', json.dumps(result)
+        assert result['readyForNextItem'] is True
+        assert result['contentId'] == 'c1'
+        assert result['contentVersion'] == 'ver-1'
+        assert 'revisionId' not in result
+        assert screenshot.exists()
+        assert ('POST', '/api/mcp/v1/content/preview-session', {'subjectSlug': 'chem', 'unitId': 'u1', 'contentType': 'chapter', 'contentId': 'c1'}) in requests
+        assert any(method == 'GET' and path.startswith('/api/mcp/v1/content?') for method, path, _ in requests)
+        assert not any('revisions' in path or 'imports' in path for _, path, _ in requests)
+
+        stale = browser.check_content(config, client, 'chem', 'u1', 'chapter', 'c1', expected_version='ver-0')
+        assert stale['status'] == 'unverified'
+        assert stale['diagnostics'][0]['code'] == 'RENDER_CHECK_UNAVAILABLE'
+        assert stale['diagnostics'][0]['checkPhase'] == 'content-readback'
+    finally:
+        server.shutdown()
+
+
+def test_resolve_preview_url_blocks_external_and_protocol_relative_urls():
+    import pytest
+    from fivehive_mcp import browser
+    assert browser._resolve_preview_url('http://localhost:3000', '/mcp-preview/abc') == 'http://localhost:3000/mcp-preview/abc'
+    assert browser._resolve_preview_url('http://localhost:3000', 'http://localhost:3000/mcp-preview/abc') == 'http://localhost:3000/mcp-preview/abc'
+    for bad in ('', '//evil.test/x', 'https://evil.test/mcp-preview/abc', 'javascript:alert(1)'):
+        with pytest.raises(RuntimeError):
+            browser._resolve_preview_url('http://localhost:3000', bad)

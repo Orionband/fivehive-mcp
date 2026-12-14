@@ -311,7 +311,7 @@ def test_finish_recovers_lost_image_cache_from_saved_docx_without_google(tmp_pat
     root,job=port.resolve_job(config,created['job'])
     job['sourcePath']=str(path)
     uploads=[]
-    client=SimpleNamespace(put_bytes=lambda url,data,mime: uploads.append(data) or {'url':'/image'})
+    client=SimpleNamespace(post_bytes=lambda url,data,mime: uploads.append(data) or {'url':'/image'})
     def no_network(*args,**kwargs):raise AssertionError('DOCX image should not need Google')
     monkeypatch.setattr(port.httpx,'Client',no_network)
     result=port._upload_images(config,client,root,job,'import')
@@ -343,7 +343,7 @@ def test_partial_image_uploads_are_reused_after_one_image_fails(tmp_path,monkeyp
         return data.getvalue()
     monkeypatch.setattr(port,'_source_bytes',source_bytes)
     uploads=[]
-    client=SimpleNamespace(put_bytes=lambda url,data,mime: uploads.append(url) or {'url':'/image'})
+    client=SimpleNamespace(post_bytes=lambda url,data,mime: uploads.append(url) or {'url':'/image'})
     with pytest.raises(port.PortError,match='do not restart'):
         port._upload_images(config,client,root,job,'import')
     assert len(uploads)==1

@@ -14,8 +14,20 @@ def checked_json(response: httpx.Response):
         except (ValueError, AttributeError):
             code, request_id = "WEBSITE_ERROR", "unavailable"
         # Don't emit request headers, response HTML, or bearer/source URLs.
-        actions = {"REVISION_CONFLICT": "Reread the current import and destination revision before editing.", "INVALID_CONTENT": "Run validate_json and compare the saved content with its content-type schema.", "INVALID_REVISION": "Read the saved revision and check its content-type schema.", "DASHBOARD_REQUIRED": "Publication is available only through the signed-in dashboard.", "COURSE_SCOPE": "Pair with the intended course or choose an authorized destination.", "CONNECTION_INVALID": "Reconnect to the configured website.", "IDEMPOTENCY_CONFLICT": "Read job status; use a new key only for a changed request."}
-        action = actions.get(code, "Inspect job status before retrying the same idempotency key.")
+        actions = {
+            "REVISION_CONFLICT": "Reread the current import and destination revision before editing.",
+            "CONTENT_CONFLICT": "Reread the current website content and its contentVersion before saving again.",
+            "VERSION_CONFLICT": "Reread the current website content and its contentVersion before saving again.",
+            "CONCURRENT_EDIT": "Reread the current website content and its contentVersion before saving again.",
+            "INVALID_CONTENT": "Run validate_json and compare the saved content with its content-type schema.",
+            "INVALID_REVISION": "Read the saved revision and check its content-type schema.",
+            "DASHBOARD_REQUIRED": "Publication is available only through the signed-in dashboard.",
+            "COURSE_SCOPE": "Pair with the intended course or choose an authorized destination.",
+            "CONNECTION_INVALID": "Reconnect to the configured website.",
+            "IDEMPOTENCY_CONFLICT": "Read job status; use a new key only for a changed request.",
+        }
+        default_action = "Reread the current website content and its contentVersion before saving again." if response.status_code == 409 else "Inspect job status before retrying the same idempotency key."
+        action = actions.get(code, default_action)
         raise ToolError(f"{code}: website returned HTTP {response.status_code}; requestId={request_id}. {action}")
     return response.json()
 
@@ -31,6 +43,9 @@ def safe_website_error(error: Exception) -> dict:
                 "BACKEND_UNAVAILABLE": "Start Firebase Auth and Firestore emulators, then retry.",
                 "CONNECTION_INVALID": "Reconnect this MCP to the configured website.",
                 "COURSE_SCOPE": "Pair with an account that is authorized for the selected destination.",
+                "CONTENT_CONFLICT": "Reread the current website content and its contentVersion before saving again.",
+                "VERSION_CONFLICT": "Reread the current website content and its contentVersion before saving again.",
+                "CONCURRENT_EDIT": "Reread the current website content and its contentVersion before saving again.",
             }
             return {
                 "code": code, "httpStatus": int(match[2]), "requestId": match[3],
@@ -69,6 +84,12 @@ class WebsiteClient:
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
         response = httpx.post(self.config.website_base_url.rstrip("/") + path, headers=headers, json=payload, timeout=30)
+        return checked_json(response)
+
+    def post_bytes(self, path: str, data: bytes, content_type: str):
+        headers = self._headers()
+        headers["Content-Type"] = content_type
+        response = httpx.post(self.config.website_base_url.rstrip("/") + path, headers=headers, content=data, timeout=30)
         return checked_json(response)
 
     def put_bytes(self, path: str, data: bytes, content_type: str):

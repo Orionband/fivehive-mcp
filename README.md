@@ -54,7 +54,7 @@ The installer writes `%LOCALAPPDATA%\fivehive-mcp\config.toml`. Set `website_bas
 
 For Google Docs, use the Drive connector's `fetch` with `download_raw_file=true`, `include_base64=false`, and `raw_export_mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document"`. Pass the returned `file_uri` to `start_port` as `source_file`. The MCP downloads in chunks, verifies the complete DOCX, and caches it for reuse. Ordinary Drive exports have a 10 MB limit. For multi-tab documents, also supply `google_doc` and the exact tab title: the selected tab supplies the text, while the DOCX supplies its original images. Reuse the returned `sourcePath` as `docx_path` for later tabs.
 
-MCP creates private revisions; the user publishes through the dashboard. Quality findings, including confirmed errors and incomplete verification, are advisory. The agent reports them in client chat. It must not claim source fidelity from a schema pass or an HTTP success.
+MCP saves ordinary articles, tests and FRQs in the selected course and unit. Review and publish them using the normal dashboard editors and visibility controls. Quality findings, including confirmed errors and incomplete verification, are advisory. The agent reports them in client chat. It must not claim source fidelity from a schema pass or an HTTP success.
 
 For a timed benchmark, measure from initial source retrieval through final reporting, including retries and browser checks. `port_status` reports successful source import through the last recorded job step; that excludes fetching/setup and is not the full benchmark duration. Legacy explicit timer tools remain available with the legacy tool surface.
 
