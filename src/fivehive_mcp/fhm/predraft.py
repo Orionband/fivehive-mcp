@@ -14,6 +14,7 @@ from .autofix import autofix_text
 from .inline import SAFE_URL_RE, escape_text
 from .mathconv import SUB_C, SUB_O, SUP_C, SUP_O, UNICODE_MATH, convert_prose, formula, prose_pieces
 from .recover import ENVIRONMENT, canonical, split_formula, suspicious
+from .people import BYLINE as BYLINE_RE, CREDIT as CREDIT_RE, HANDLE as HANDLE_RE
 from .syntax import heading_text, recovered
 from .parse import TOPIC_HEADING_RE, escape_line
 from .source_layout import without_editor_controls, PRACTICE_HEADING_RE
@@ -40,30 +41,25 @@ RULES = {
     "frq-set": "Free-response questions converted to ::: frq blocks with parts and criteria",
 }
 
-BYLINE_RE = re.compile(r"^(?:(?:written|authored|created|made|compiled)\s+by|authors?\s*:)\s+(.+)$", re.I)
-# A single name-like word, "mapleleaf" or "user2027", with nothing but a heading after it.
 QUESTION_SPAN_RE = re.compile(r"\bQuestions?\s+(\d+)\s*[-–—]\s*\d+")
-HANDLE_RE = re.compile(r"(?=\S{5,}$)(?:[a-z][\w.-]*|[\w.-]*\d[\w.-]*)")
 COVER_NOTE = "Cover page left off: "
-HANDLE_NOTE = "Opening line taken as the author's name: "
 LOST_TWINS = "Leftover [equation] marks removed: "
 PASTED_TABLE = "Flattened table starts at: "
 IMAGE_CREDIT_RE = re.compile(r"^\(?(?:(?:Image|Photo|Picture|Diagram|Graph) (?:created|made|taken|drawn|from|by)\b|Made (?:using|on|with|in|by)\b|(?:(?:Image|Photo|Picture) )?Credits?(?::| to\b| ?-)|(?:\w+ )?courtesy of\b)", re.I)
-CREDIT_RE = re.compile(r"^(?:peer[- ]?)?(?:edit|review|check|proofread)(?:ed|ers?|or|ors)?\b[^.?!]*(?:\bby\b|:|\blvl\b|\blevel\b)", re.I)
 URL_ONLY_RE = re.compile(r"^https?://\S+$")
 FIGURE_RE = re.compile(r"^(?:figure|fig\.)\s*\d+\s*[.:]", re.I)
 SOURCE_RE = re.compile(r"^(?:image\s+)?source(?:\s+(?:img|image))?\s*:", re.I)
 Q_START_RE = re.compile(r"^(?:Question\s+)?(\d+)(?:\.\)|[.):])\s+\S")
 Q_LABEL_RE = re.compile(r"^(?:Question\s+)?\d+(?:\.\)|[.):])\s+(\S)")
 CHOICE_RE = re.compile(r"^\(?([A-J])(?:\.\)|\)|\.|:)\s*(.*)$")
-ANSWER_RE = re.compile(r"^(?:Answer|Correct answer|Key)s?\s*:\s*([A-J](?:\s*(?:,|and|&)\s*[A-J])*)\s*\.?$", re.I)
+ANSWER_RE = re.compile(r"^(?:the\s+)?(?:correct\s+(?:answer|choice|option)s?|answers?|ans|keys?)\s*(?:(?:is|are)\b\s*:?|[:=.])\s*\(?([A-J](?:\s*(?:,|and|&)\s*[A-J])*)\)?\s*\.?$", re.I)
 TOPIC_NUMBERS = r"\d+(?:\.\d+)*(?:\s*(?:,|and|&)\s*\d+(?:\.\d+)*)*"
 TOPIC_RE = re.compile(rf"^(?:Topics?\s*:\s*(.*)|Units?\s*:\s*({TOPIC_NUMBERS})\s*\.?)$", re.I)
 PART_RE = re.compile(r"^Part\s*\(?([A-Z])\)?\s*[.:]?$", re.I)
 PART_LABEL_RE = re.compile(r'^Part\s*\(?[A-Z]\)?\s*:', re.I)
 SHARED_PROMPT_RE = re.compile(r'^(?:Questions?\s+(\d+)\s*(?:[-–—]|to)\s*(\d+)(?=\s|[.:;]|$)|Use this prompt for questions\s+(\d+)\s*(?:[-–—]|to)\s*(\d+)\b)',re.I)
 POINT_RE = re.compile(r"^P\d+\s*(?:\((\d+)\s*points?\))?\s*:", re.I)
-EXPLANATION_LABEL_RE = re.compile(r"^(?:Explanations?|Rationale|Reasoning)\s*:\s*", re.I)
+EXPLANATION_LABEL_RE = re.compile(r"^(?:Explanations?|Rationale|Reasoning|Justifications?)\s*:\s*", re.I)
 CHOICE_VERDICT_RE = re.compile(r"^(?:(?:Diagram|Choice|Option|Answer)\s+)?\(?([A-J])(?:\.\)|\)|\.)?\s+(?:is\s+)?(in)?correct\b", re.I)
 ANSWERS_HEADER_RE = re.compile(r"^(?:answers?|solutions?|explanations|answer key(?: and explanations?)?|answers? and explanations?)(?: to practice (?:problems|questions))?\s*:?$", re.I)
 ARTICLE_ANSWER_HEADER_RE = re.compile(r'^(?:answer key|answers and explanations|(?:solutions?|answers?|explanations) to practice (?:problems|questions))\s*:?$',re.I)
@@ -403,10 +399,10 @@ def _authors(text: str) -> list[str]:
     match = BYLINE_RE.match(text)
     if not match:
         return []
-    names = re.split(r";|\bpeer[- ]reviewed\b|\breviewed by\b|\bedited by\b", match.group(1), flags=re.I)[0]
+    names = re.split(r";|\bpeer[- ]reviewed\b|\breviewed by\b|\bedited by\b", match["names"], flags=re.I)[0]
     result = []
     for name in re.split(r",|\band\b|&", names):
-        name = name.strip().rstrip(".").strip()
+        name = name.strip(" .!")
         if name:
             result.append(name)
     return result
@@ -959,6 +955,18 @@ def _excerpt(text: str, size: int = 60) -> str:
     return f'"{text if len(text) <= size else text[:size - 3] + "..."}"'
 
 
+_AWARD = re.compile(r"^(?:\+\s*(\d+)(?:\s*(?:points?|pts?|marks?)\b)?|[\[(]\s*\+?(\d+)\s*(?:points?|pts?|marks?)\s*[\])]|(\d+)\s*(?:points?|pts?|marks?)\b(?=\s*(?:[:–-]|for\b)))\s*[:–-]?\s*(?=\S)", re.I)
+
+
+def _award(text: str):
+    """(points, length of the label) of a rubric line such as "P1:", "+1", "[2 marks]" or "1 point:"."""
+    own = POINT_RE.match(text)
+    if own:
+        return int(own[1]) if own[1] else None, own.end()
+    m = _AWARD.match(text)
+    return (int(m[1] or m[2] or m[3]), m.end()) if m else None
+
+
 def _frq_ranges(records: list[Record], taken: set[int]):
     """FRQs start at a Part line with P1: criteria; up to FRQ_INTRO_LIMIT records before it become the setup."""
     found = []
@@ -1154,13 +1162,17 @@ def _frq_set_blocks(records: list[Record], render, counts: dict, notes: list) ->
             label = PART_RE.match(segment[k].plain.strip()).group(1).upper()
             lines.append(f"part {label}:")
             k += 1
+            asked = False
             while k < len(segment) and not is_part(segment[k]):
                 rec = segment[k]
-                point = POINT_RE.match(rec.plain.strip()) if rec.kind == "para" else None
+                said = rec.plain.strip()
+                # "(2 points) Find x" right under the part's letter is the question itself.
+                point = _award(said) if rec.kind == "para" and (asked or POINT_RE.match(said)) else None
+                asked = asked or rec.kind == "para"
                 if point:
-                    points = int(point.group(1)) if point.group(1) else 1
-                    defaulted += not point.group(1)
-                    text = re.sub(r"^P\d+\s*(?:\(\d+\s*points?\))?\s*:\s*", "", inline_fhm(rec.groups, counts=counts), flags=re.I)
+                    points = point[0] or 1
+                    defaulted += point[0] is None
+                    text = inline_fhm(_strip_label(rec.groups, re.compile(re.escape(said[:point[1]].rstrip()) + r"\s*(\S)")), counts=counts)
                     plural = "s" if points != 1 else ""
                     lines.append(f"criterion ({points} point{plural}): {escape_line(text)}")
                 else:
@@ -1467,7 +1479,7 @@ def build_predraft(snapshot: dict, content_type: str = "article", title: str | N
     """layout is an arrange.Layout that already passed arrange.check; without one, styles and labels decide the structure."""
     counts: dict[str, int] = {}
     records, doc_title = _records(snapshot, counts)
-    handle, named = None, []
+    named = []
     # An answer key that came as a document of its own follows the questions; it is matched by number.
     given = [r for r in records if r.node and str(r.node.get("nodeId", "")).startswith("key-")] if snapshot.get("answerKey") else []
     images = [{"n":r.image_n,"assetId":r.asset,"nodeId":r.node.get('nodeId')}
@@ -1501,17 +1513,15 @@ def build_predraft(snapshot: dict, content_type: str = "article", title: str | N
     for r in ahead:
         if r.kind == "heading" and BYLINE_RE.match(r.plain):
             r.kind = "para"
-    if content_type == "article" and not (layout and layout.authors) and len(ahead) == 2 and ahead[1].kind == "heading" and HANDLE_RE.fullmatch(ahead[0].plain.strip()):
-        handle = ahead[0]
     if content_type == "article" and (title or doc_title):
         # Among the opening lines, the course's name and the title itself are shown by the page already.
         same = lambda a, b: re.sub(r"\W", "", a).lower() == re.sub(r"\W", "", b).lower()
         named += [r.plain for r in [r for r in records if r.kind != "blank"][:3] if r.kind in {"heading", "para"}
                   and (same(_unnumbered(r.plain), title or doc_title) or re.fullmatch(r"AP( [A-Z]\w*)+", r.plain.strip()))]
     title = title or doc_title or snapshot.get("title") or (snapshot.get("tabs") or [{}])[0].get("title", "")
-    authors: list[str] = _authors("written by " + layout.authors) if layout and layout.authors else [handle.plain.strip()] if handle else []
+    authors: list[str] = _authors("written by " + layout.authors) if layout and layout.authors else []
     blocks: list[str] = []
-    notes: list[str] = [HANDLE_NOTE + authors[0]] if handle else []
+    notes: list[str] = []
     # Inventory is source-derived, not conditional on what rendering happened
     # to consume. Missing conversion output must remain visible to validation.
     assets = {a.get("assetId"): a for a in snapshot.get("assets", [])}
@@ -1521,7 +1531,7 @@ def build_predraft(snapshot: dict, content_type: str = "article", title: str | N
     supplied_topics = list(dict.fromkeys(re.findall(r'\bTopic\s+(\d+\.\d+)\b', ' '.join(topic_sources), re.I) + [m.group(1) for s in topic_sources for m in [re.match(r"^\s*(\d+\.\d+)\s*[-–—:]", s.strip())] if m]))
     arranged = []
     if builder:
-        builder.hide(named + ([handle.plain] if handle else []))
+        builder.hide(named)
         records, arranged, _ = builder.article() if content_type == 'article' else ([], [], set())
         placed = [(records[a], b - a, q) for a, b, q in arranged]
         records = _credits_after_images(records)
@@ -1532,7 +1542,7 @@ def build_predraft(snapshot: dict, content_type: str = "article", title: str | N
             counts["answer-section"] = counts.get("answer-section", 0) + solved
         arranged = [(at(rec), at(rec) + size, q) for rec, size, q in placed] + [(k, k + 1, r.parsed) for k, r in enumerate(records) if r.kind == "written"]
     elif content_type == 'article':
-        records = _without_opening([r for r in records if r is not handle], named)
+        records = _without_opening(records, named)
         records = _credits_after_images(records)
         from .pairing import join
         records, solved = join(records)

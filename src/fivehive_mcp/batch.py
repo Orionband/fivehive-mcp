@@ -5,8 +5,9 @@ import re
 from dataclasses import asdict
 
 from . import port, reading, repairs
+from .recheck import AUTHOR
 from .fhm import arrange
-from .fhm.predraft import COVER_NOTE, HANDLE_NOTE, LOST_TWINS, layout_lines
+from .fhm.predraft import COVER_NOTE, LOST_TWINS, layout_lines
 from .fhm.parse import parse_document
 from .survival import _said
 
@@ -366,12 +367,9 @@ def advance(config, name: str, job: str, finish, rejected: dict | None = None) -
     if left:
         lines.append(f"  tell the user: {left} line(s) under a practice heading read as a worked example and stayed article text")
     lines += [f"  tell the user: {t}" for t in unsolved(text)]
-    first = next((l for l in text.split("---", 2)[2].split("\n") if l.strip()), "")
-    if re.fullmatch(r"# (?:[a-z]\S*|\S*\d\S*)", first) and not parse_document(text).meta.get("authors"):
-        lines.append(f'  tell the user: the opening line "{first[2:]}" may be the author\'s name; it was left as a heading')
-    handle = next((n[len(HANDLE_NOTE):] for n in state.get("notes", []) if n.startswith(HANDLE_NOTE)), None)
-    if handle:
-        lines.append(f'  tell the user: the opening line "{handle}" was taken as the author\'s name')
+    taken = [n.split(": ", 1)[1] for n in state.get("notes", []) if n.startswith(("Removed editorial credit line: ", "Removed heading or section label: "))]
+    if taken:
+        lines.append("  tell the user: left off the page as credits or labels: " + "; ".join(f'"{n[:90]}"' for n in dict.fromkeys(taken)))
     lines += [f"  tell the user: the text before the directions was left off as a cover page: {n[len(COVER_NOTE):]}" for n in state.get("notes", []) if n.startswith(COVER_NOTE)]
     twins = next((n.rsplit(" ", 1)[1] for n in state.get("notes", []) if n.startswith(LOST_TWINS)), None)
     if twins:
@@ -542,8 +540,14 @@ def repair(config, replies: list[dict], finish) -> str:
             if keep and not (reply.get("text") or reply.get("answer")):
                 if item.kind == "title":
                     rejected[repairs.signature(item)] = repairs.NO_TITLE
-                elif item.kind == "formula":
-                    rejected[repairs.signature(item)] = "it cannot be kept, because it does not display correctly; send a corrected formula"
+                elif item.kind == "formula" and repairs.signature(item) not in entry.setdefault("pressed", []):
+                    entry["pressed"].append(repairs.signature(item))
+                    rejected[repairs.signature(item)] = ("it does not display as it stands. Everything the author typed is still there, so put the braces and brackets where the expression "
+                                                         "makes sense and send that. Keep it again only if it is beyond repair; then it is shown as typed and the user is told")
+                elif item.kind == "formula":        # one damaged formula does not cost the page
+                    typed = item.current.strip().removeprefix("$@").removesuffix("$").replace("`", "")
+                    accepted.append((item, f"`{typed}`"))
+                    entry["disclose"].append(f"a damaged formula could not be repaired and is shown as typed: {typed[:120]} ({keep})")
                 elif item.kind == "answer" and item.hint and repairs.signature(item) not in entry.setdefault("pressed", []):
                     entry["pressed"].append(repairs.signature(item))
                     rejected[repairs.signature(item)] = ("work the answer out from the explanation or from what the document teaches, and give its letter; "
@@ -560,7 +564,7 @@ def repair(config, replies: list[dict], finish) -> str:
             if value and item.kind == "answer" and "unsupported " + repairs.signature(item) not in entry.setdefault("pressed", []) and repairs.unsupported(item, value):
                 entry["pressed"].append("unsupported " + repairs.signature(item))
                 value, problem = None, repairs.unsupported(item, value)
-            if value == "" and _maybe_author(text, item):
+            if value == "" and item.kind != "ask" and _maybe_author(text, item):
                 value, problem = None, "this opening line may be the author's name and the page names no author; keep it and tell the user"
             if value and item.flagged and _rewrites_author(source, item.current, value):
                 value, problem = None, ("the source says exactly what the page says, so this is the author's own wording or value. Keep it, fix only the notation, "
@@ -576,7 +580,11 @@ def repair(config, replies: list[dict], finish) -> str:
                 entry["disclose"].append(f"a question was rebuilt at line {item.line} and its answer was marked by the checker, not by the source; confirm it")
             if value.startswith(":::") and item.kind == "ask":
                 entry["disclose"].append(f"a question had run into the explanation before it (near line {item.line}) and was given its own card; check where it begins and its answer")
-            if value == "" and item.kind == "ask":
+            if item.kind == "ask" and value.startswith(AUTHOR):
+                entry["disclose"].append(f"{value[len(AUTHOR):]} was taken from the page as its author; confirm it")
+            elif value == "" and item.kind == "ask" and " is shown" not in item.problem:
+                entry["disclose"].append(f"removed from the page: {item.current.strip()[:120]}")
+            elif value == "" and item.kind == "ask":
                 entry["disclose"].append(f'removed a section label shown inside a question: {item.problem.split(" is shown")[0]}')
             elif value == "" and item.kind in {"text", "lines"}:
                 entry["disclose"].append(f'removed a stray label: "{item.current.strip()[:80]}" ({reply["remove"].strip()})')

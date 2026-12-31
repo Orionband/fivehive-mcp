@@ -22,7 +22,7 @@ def is_author_byline(text: str, authors: str) -> bool:
 
 
 def without_editor_controls(text: str) -> str:
-    if re.search(r'(?:^|\s)Select an Image\s*$', text):      # the button under a picture, copied along with its caption
+    if re.fullmatch(r'\s*(?:(?:made|created|drawn|credit|source|image|photo|picture|by|from)\b.{0,80}\s)?Select an Image\s*', text, re.I):      # the button under a picture, copied along with its caption
         text = re.sub(r'\s*Select an Image\s*$', '', text)
     start = text.find(CONTROLS[0])
     if start < 0:

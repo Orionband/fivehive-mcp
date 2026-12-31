@@ -5,7 +5,7 @@ import re
 import unicodedata
 
 from .fhm.mathconv import GREEK, SUBSCRIPTS, SYMBOLS
-from .fhm.predraft import BYLINE_RE, CREDIT_RE
+from .fhm.people import BYLINE as BYLINE_RE, CREDIT as CREDIT_RE
 from .fhm.recover import canonical, clean_math
 from .fhm.source_layout import without_editor_controls
 from .repairs import _sentences, atoms

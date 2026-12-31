@@ -403,6 +403,11 @@ def clean_math(tex: str) -> str:
     tex = tex.strip()
     for name in reversed(stack):
         tex += r"\end{" + name + "}"
+    # No brace closes where a command still waits for its argument. With all braces accounted for, it slipped there from the end.
+    slipped = re.search(r"\\(?:" + "|".join(sorted(TAKES_ARGUMENT - {"left", "right", "begin", "end"})) + r")(?=\s*\}\s*\{)", tex)
+    if slipped and _balance(tex) == 0:
+        moved = tex[:slipped.end()] + tex[slipped.end():].lstrip().removeprefix("}") + "}"
+        tex = moved if balanced(moved) else tex
     # Surplus closing braces at the very end belong to nothing.
     while tex.endswith("}") and not tex.endswith(r"\}") and _balance(tex) < 0:
         tex = tex[:-1].rstrip()
