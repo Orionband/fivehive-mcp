@@ -5,6 +5,7 @@ authorized client) retrieves the document through its Google Drive connector
 and passes the resulting Google Docs resource to ``ingest_source_document``.
 """
 
+import copy
 import hashlib
 import json
 import re
@@ -26,6 +27,44 @@ def _walk_tabs(tabs: list[dict], parent: str | None = None):
         tab_id = props.get("tabId") or tab.get("tabId", "")
         yield tab, parent
         yield from _walk_tabs(tab.get("childTabs", []), tab_id)
+
+
+PROPOSED_SHARE = 0.2     # above this, "suggesting" is how the page was written, not how it was commented on
+
+
+def _said(element: dict) -> str:
+    return element.get("textRun", {}).get("content", "")
+
+
+def _proposed(element: dict) -> bool:
+    return bool(element.get("suggestedInsertionIds") or any(isinstance(v, dict) and v.get("suggestedInsertionIds") for v in element.values()))
+
+
+def _elements(node):
+    """Every list of paragraph elements below a node, tables included."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "elements" and isinstance(value, list):
+                yield node
+            else:
+                yield from _elements(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _elements(value)
+
+
+def _without_proposals(tabs: list[dict]) -> tuple[list[dict], list[str]]:
+    """The tabs without text someone only proposes to add. Until the author accepts it, it is a comment on the page, not a part of it."""
+    paragraphs = [p for tab in tabs for p in _elements(tab["documentTab"].get("body", {}))]
+    proposed = [_said(e) for p in paragraphs for e in p["elements"] if _proposed(e)]
+    whole = sum(len(_said(e)) for p in paragraphs for e in p["elements"])
+    if not proposed or sum(map(len, proposed)) > PROPOSED_SHARE * whole:
+        return tabs, []
+    tabs = [{**tab, "documentTab": copy.deepcopy(tab["documentTab"])} for tab in tabs]
+    for tab in tabs:
+        for paragraph in _elements(tab["documentTab"].get("body", {})):
+            paragraph["elements"] = [e for e in paragraph["elements"] if not _proposed(e)]
+    return tabs, [text for text in (" ".join(p.split()) for p in proposed) if text]
 
 
 def _normalize(document: dict, tabs: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
@@ -116,7 +155,8 @@ def snapshot_from_document(document: dict, source_url: str | None = None, tab_id
             continue
         document_tab = tab.get("documentTab") or {key: tab[key] for key in ("body", "inlineObjects", "positionedObjects", "lists", "namedStyles", "footnotes", "headers", "footers") if key in tab}
         tabs.append({"tabId": tab_id, "title": props.get("title") or tab.get("title", ""), "parentTabId": parent, "index": props.get("index", tab.get("index", 0)), "documentTab": document_tab})
+    tabs, proposed = _without_proposals(tabs)
     normalized, assets, diagnostics = _normalize(document, tabs)
     if tab_ids and set(tab_ids) - {tab["tabId"] for tab in tabs}:
         raise ValueError("One or more selected tabs are unavailable")
-    return {"snapshotId": snapshot_id, "snapshotHash": f"sha256:{snapshot_digest}", "documentId": document_id, "sourceUrl": source_url, "title": document.get("title", ""), "revisionId": document.get("revisionId"), "extractedAt": datetime.now(timezone.utc).isoformat(), "suggestionsViewMode": suggestions_view_mode, "tabs": tabs, "normalized": normalized, "assets": assets, "diagnostics": diagnostics, "raw": document}
+    return {"snapshotId": snapshot_id, "snapshotHash": f"sha256:{snapshot_digest}", "documentId": document_id, "sourceUrl": source_url, "title": document.get("title", ""), "revisionId": document.get("revisionId"), "extractedAt": datetime.now(timezone.utc).isoformat(), "suggestionsViewMode": suggestions_view_mode, "tabs": tabs, "tabCount": sum(1 for _ in _walk_tabs(raw_tabs)), "normalized": normalized, "assets": assets, "diagnostics": diagnostics, "proposed": proposed, "raw": document}

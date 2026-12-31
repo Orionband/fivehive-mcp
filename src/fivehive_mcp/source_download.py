@@ -21,7 +21,7 @@ STREAMING_RECOVERY = (
     "Download the source through the Google Drive connector's fetch tool with "
     "download_raw_file=true, include_base64=false and "
     "raw_export_mime_type=application/vnd.openxmlformats-officedocument.wordprocessingml.document, "
-    "then pass its fresh file_uri to start_port as source_file. "
+    "then pass its fresh file_uri to port_documents as source_file. "
     "The ordinary export endpoint is limited to 10 MB; do not switch to expiring image links."
 )
 CHUNK_SIZE = 64 * 1024

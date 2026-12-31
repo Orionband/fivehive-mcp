@@ -62,6 +62,9 @@ def safe_website_error(error: Exception) -> dict:
     return {"code": "WEBSITE_REQUEST_FAILED", "message": "The website request failed; sensitive exception details were withheld."}
 
 
+_keyring = threading.Lock()
+
+
 class WebsiteClient:
     def __init__(self, config: Config):
         self.config = config
@@ -70,7 +73,7 @@ class WebsiteClient:
 
     def _load_credentials(self) -> tuple[str, str | None]:
         """Read the system keyring once. It is not safe to use from several upload threads: it can fail or hang."""
-        with self._lock:
+        with self._lock, _keyring:
             if self._credentials is None:
                 token = load_secret(self.config.profile, "website-token")
                 if not token:

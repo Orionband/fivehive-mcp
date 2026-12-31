@@ -15,19 +15,18 @@ winget install -e --id Python.Python.3.13
 
 In a new powershell window in the directory that it is installed:
 ```powershell
-uv sync --extra test
-uv run pytest tests
-uv build
 .\install.ps1 -Targets codex -WebsiteBaseUrl https://www.fivehive.org
 ```
+
+The script builds and installs everything itself; the tests are only needed after changing the code.
 
 2. Install the Google Drive plugin on codex, or the Google Drive and Google Docs connector on Claude or Google Drive and Google Docs customization for Antigravity. Google for installation guidance.
 
 3. Restart your AI client or reconnect its MCP servers so it loads **fivehive-mcp**. The client starts the MCP automatically over stdio; you do not need to leave a separate terminal running or expose an MCP port.
 
-4. Ask the AI to call `auth_status`, then `connect_website` if FiveHive is not connected. Open the returned verification URL, sign in through the normal FiveHive website, review the connection label, and select the courses this connection may access. Your website account must already have **member or admin** access; there is no separate MCP role.
+4. Ask the AI to call `connect_website` if FiveHive is not connected yet (`doctor` tells). Open the returned verification URL, sign in through the normal FiveHive website, review the connection label, and select the courses this connection may access. Your website account must already have **member or admin** access; there is no separate MCP role.
 
-5. Once you approve the connection in the browser, ask the AI to call `exchange_website` with the returned pairing ID, then check `auth_status` again. 
+5. Once you approve the connection in the browser, ask the AI to call `exchange_website` with the returned pairing ID. It is needed again only when that connection expires or is removed.
 
 
 ## Other clients and website environments
@@ -65,7 +64,18 @@ The split is deliberate. Notation is settled by code: `fhm/recover.py` reads eac
 
 Pages are built for what a visitor sees. `fhm/settle.py` counts lists the way Word does and separates headings and picture credits from the text typed with them. `fhm/pairing.py` joins practice questions to a separate solutions section, one to one, only when both sides count up to the same number; otherwise nothing moves and the user is told. Practice that exists only as screenshots is typed by the model from the pictures and reported. A set without a time limit gets the pace of the AP exams, which is also reported.
 
-For Google Docs, call the Drive connector's `fetch` with `download_raw_file=true`, `include_base64=false` and `raw_export_mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document"`, and pass the returned `file_uri` as `source_file`. For multi-tab documents also pass `google_doc` and the exact tab title. For a local multi-tab DOCX, `port_documents` lists the tabs; choose them as `"Tab 3"` or by opening line.
+For Google Docs, call the Drive connector's `fetch` with `download_raw_file=true`, `include_base64=false` and `raw_export_mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document"`, and pass the returned `file_uri` as `source_file`. Only the first document needs a source; those after it use the same file, which is fetched once. Without a tab, `port_documents` lists the tabs; choose them as `"Tab 3"` or by opening line. `google_doc` (a `get_document` response, or the path of a JSON file holding it) is only needed when the export holds a single tab.
+
+Comments never become part of a page. Suggested edits the author has not accepted are left off, and lines that read like a reviewer's note are shown to the model, which decides. Whatever is left off is reported to the user.
+
+### Any AI client
+
+Clients differ in two ways that used to cost documents. Many stop waiting for a tool after about a minute, and many cut long results out of the middle without telling the model (`clients.py`):
+
+- Work that takes longer than 45 seconds goes on in the background. The reply says so, `port_status` waits for the rest, and repeating a call joins the running work instead of importing twice. `FIVEHIVE_MCP_REPLY_SECONDS` changes the limit; `0` waits for as long as it takes.
+- The pages of the final read end each part with a word, which the model returns in `flag_lines(seen=...)`. Parts whose words are missing are shown again, and until then the document is not recorded as checked.
+
+Claude Code does neither and is not asked for any of this. A chat that started without the server can use the same tools from its shell: `fivehive-mcp call` lists them, `fivehive-mcp call TOOL arguments.json --chat NAME` uses one. To use a newer checkout at once, without installing it or restarting the client, run the same from there: `uv run --project FOLDER fivehive-mcp call`. It uses the website connection that is already there.
 
 Source errors are preserved and reported, not corrected. Nothing is published: review and publish in the dashboard. `finish_port` is only needed after a later manual edit with `read_draft_text` and `replace_draft_lines`.
 

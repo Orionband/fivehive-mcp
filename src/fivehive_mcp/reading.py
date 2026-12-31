@@ -20,6 +20,7 @@ from .repairs import _sentences, atoms
 from .survival import glued, missing
 
 PAGE = 24_000       # characters; clients cut longer tool results
+TIGHT = 8_000       # for a client whose limits are not known; the tightest common one is 10 KB
 
 
 def readable(tex: str) -> str:
@@ -111,7 +112,7 @@ def view(text: str, source: str = "") -> list[tuple[int, str]]:
             continue        # a stimulus repeated for each of its questions
         seen.add(raw)
         raw = unescape_line(raw)
-        shown = _line(raw, names, author)
+        shown = _line(raw, set() if raw.startswith("#") else names, author)       # a heading holds no formulas
         if shown:
             out.append((number, shown))
     return out
@@ -148,7 +149,7 @@ def chosen(name: str, text: str, inferred: list[str]) -> list[str]:
     return out
 
 
-def pages(documents: list[tuple]) -> list[str]:
+def pages(documents: list[tuple], limit: int = PAGE) -> list[str]:
     """Pack (number, title, draft text, source text) of finished documents into pages that fit one tool result."""
     from .recheck import sheet
     out, page = [], ""
@@ -158,7 +159,7 @@ def pages(documents: list[tuple]) -> list[str]:
         page += "\n" if page else ""
         for line in [f"== {name} {title}", *([INFERRED, *worked_out] if worked_out else []), *(["Compare these first:", *found] if found else []), *sheet(name, text, source),
                      "Sentences:", *(f"{name}:{number} {shown}" for number, shown in view(text, source))]:
-            if len(page) + len(line) + 1 > PAGE:
+            if len(page) + len(line) + 1 > limit:
                 out.append(page)
                 page = f"== {name} {title} (continued)\n"
             page += line + "\n"

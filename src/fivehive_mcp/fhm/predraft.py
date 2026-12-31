@@ -1468,6 +1468,12 @@ def _unnumbered(title: str) -> str:
     return title.strip() if re.match(r"(?:and|&|,|to)\s*\d", rest) else rest
 
 
+def _tab_name(name: str) -> str:
+    """The name a tab was given, without its place in the row ("07 - Mean Value Theorem"). "Tab 7" is no name."""
+    name = re.sub(r"^\d+\s*[-–—.:)]\s+", "", name).strip()
+    return "" if re.fullmatch(r"(?:Tab\s*)?\d*", name, re.I) else _unnumbered(name)
+
+
 def layout_lines(snapshot: dict, content_type: str) -> list:
     """The numbered lines a layout reply refers to (see arrange.py)."""
     from .arrange import lines
@@ -1493,7 +1499,13 @@ def build_predraft(snapshot: dict, content_type: str = "article", title: str | N
     if not title and doc_title and content_type == "article" and re.fullmatch(r"AP( [A-Z]\w*)+", doc_title.strip()) and lead and lead.kind in {"heading", "para"} \
             and TOPIC_HEADING_RE.match(lead.plain) and len(lead.plain.split()) <= 14:
         doc_title, named = _unnumbered(lead.plain), [lead.plain]        # "AP Biology" names the course, the line below it the page
-    if not (title or doc_title) and str(snapshot.get("documentId", "")).startswith("docx:"):
+    one_of_many = snapshot.get("tabCount", 1) > 1       # the file's name then names the collection, not this page
+    if one_of_many and not (title or doc_title):
+        filled = [r for r in records if r.kind != "blank"]
+        first = next((r for r in filled[:2] if r.kind in {"heading", "para"} and TOPIC_HEADING_RE.match(r.plain) and len(r.plain.split()) <= 14), None)
+        tab = (snapshot.get("tabs") or [{}])[0].get("title", "").strip()
+        title = first and _unnumbered(first.plain) or _tab_name(tab)
+    if not (title or doc_title) and (one_of_many or str(snapshot.get("documentId", "")).startswith("docx:")):
         # A file name is not a title; the numbered topic heading that opens the document is.
         filled = [r for r in records if r.kind != "blank"]
         first = next((r for r in filled if not (r.kind in {"heading", "para"} and (BYLINE_RE.match(r.plain) or HANDLE_RE.fullmatch(r.plain.strip())))), None)
@@ -1518,7 +1530,8 @@ def build_predraft(snapshot: dict, content_type: str = "article", title: str | N
         same = lambda a, b: re.sub(r"\W", "", a).lower() == re.sub(r"\W", "", b).lower()
         named += [r.plain for r in [r for r in records if r.kind != "blank"][:3] if r.kind in {"heading", "para"}
                   and (same(_unnumbered(r.plain), title or doc_title) or re.fullmatch(r"AP( [A-Z]\w*)+", r.plain.strip()))]
-    title = title or doc_title or snapshot.get("title") or (snapshot.get("tabs") or [{}])[0].get("title", "")
+    tab_title = (snapshot.get("tabs") or [{}])[0].get("title", "")
+    title = title or doc_title or (tab_title if one_of_many else snapshot.get("title") or tab_title)
     authors: list[str] = _authors("written by " + layout.authors) if layout and layout.authors else []
     blocks: list[str] = []
     notes: list[str] = []

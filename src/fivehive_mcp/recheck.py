@@ -12,7 +12,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 
-from .fhm.parse import unescape_line
+from .fhm.parse import parse_document, unescape_line
 from .fhm.people import BYLINE as BYLINE_RE, CREDIT as CREDIT_RE, HANDLE
 from .reading import _as_read
 from .repairs import _sentences
@@ -30,6 +30,37 @@ def _opening(text: str, words: int = 9) -> str:
 
 AUTHOR = "author of the page: "
 EDITOR_NOTE = re.compile(r"[(\[](?!image)[^()\[\]]*\b(?:(?:when|before|while) (?:porting|publishing|uploading)|remove (?:this|when|before)|to[- ]?do|placeholder)\b[^()\[\]]*[)\]]", re.I)
+
+
+ONE_PERSON = re.compile(r"(?<![\w'’])I(?:['’](?:m|d|ve|ll)\b| (?!and\b|or\b|is\b|has\b|was\b)[a-z]{2,})")
+
+
+def _one_speaks(said: str) -> bool:
+    """Whether somebody says "I". After a name it is a number: "Group I metals"."""
+    return any(not re.search(r"[A-Z]\w*\s$", said[:m.start()]) for m in ONE_PERSON.finditer(said))
+
+
+def _to_someone(sentence: str) -> bool:
+    """One person speaking to another. An author does that too, so it is only a reason to ask."""
+    said = re.sub(r"‹[^›]*›", "", _as_read(unescape_line(sentence)))
+    return bool(_one_speaks(said) and re.search(r"\byou(?:r|['’]\w+)?\b", said, re.I))
+
+
+def _subject(text: str) -> set[str]:
+    return {w[:6] for w in re.findall(r"[a-z]{4,}", re.sub(r"‹[^›]*›", "", text).lower())}
+
+
+def asides(text: str) -> list[tuple[int, str]]:
+    """Lines that may be a note to whoever wrote the page: they stand alone and either speak as "I" or share no word with the subject
+    of the page. Which of them really are one takes a reader."""
+    blocks = parse_document(text).blocks
+    alone = [(b["line"], _as_read(unescape_line(b["text"]))) for b, after in zip(blocks, blocks[1:] + [{"t": "end"}])
+             if b["t"] == "para" and not (b["text"].rstrip().endswith(":") or after["t"] in {"list", "math"})]
+    alone += [(i["line"], _as_read(unescape_line(i["text"]))) for b in blocks if b["t"] == "list" for i in b["items"] if i.get("line")]
+    common = Counter(w for _, said in alone for w in _subject(said))
+    return [(line, said) for line, said in sorted(alone)
+            if _one_speaks(re.sub(r"‹[^›]*›", "", said)) and not re.search(r"\byou", said, re.I)
+            or "‹" not in said and 1 < len(said.split()) <= 25 and re.search(r"[a-z]{3}", said) and sum(common[w] > 2 for w in _subject(said)) < 1]
 
 
 def _is_label(text: str) -> bool:
@@ -198,6 +229,12 @@ def doubts(text: str) -> list[Doubt]:
             rest = " ".join((raw[:note.start()].rstrip() + kept + raw[note.end():]).split())
             out.append(Doubt(number, number, f'"{_opening(note[0], 14)}" reads like a note to whoever puts the page online, not to its readers. Is it? (yes removes it)', rest))
             continue
+        spoken = None if inside or raw.startswith(("#", "|", "caption:", ":::")) else next(((a, b) for a, b in _sentences(raw) if _to_someone(raw[a:b])), None)
+        if spoken:
+            rest = " ".join((raw[:spoken[0]] + raw[spoken[1]:]).split())
+            out.append(Doubt(number, number, f'"{_opening(_as_read(unescape_line(raw[slice(*spoken)])), 30)}" Is this a comment left for the writer of the page, by a reviewer for example? '
+                             '(yes removes it; no if the author says it to the students)', "" if re.fullmatch(r"(?:[-*]|\d+\.)?", rest) else rest))
+            continue
         plain = re.sub(r"^#+ ", "", _bare(raw)).strip()
         below = next((l for l in lines[number:] if l.strip()), "")
         if number == opening and unsigned and HANDLE.fullmatch(plain) and below.startswith("#"):
@@ -230,4 +267,5 @@ def sheet(name: str, text: str, source_text: str) -> list[str]:
     lines = text.split("\n")
     headings = [f"{n} {l}" for n, l in enumerate(lines, 1) if re.match(r"#{1,3} ", l)]
     lost = _unplaced([" ".join(l.split()) for l in source_text.split("\n") if l.strip()], text)
-    return (["Headings: " + "; ".join(headings)] if headings else []) + (["Source lines not on the page: " + ", ".join(lost[:20])] if lost else [])
+    notes = [f"{name}:{n} {said[:160]}" for n, said in asides(text)]
+    return (["Asides:", *notes] if notes else []) + (["Headings: " + "; ".join(headings)] if headings else []) + (["Source lines not on the page: " + ", ".join(lost[:20])] if lost else [])

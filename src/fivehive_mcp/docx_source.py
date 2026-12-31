@@ -23,6 +23,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .docx_images import NS, _xml
+from .source_documents import PROPOSED_SHARE
 
 W = NS["w"]
 A = NS["a"]
@@ -307,6 +308,8 @@ class _Package:
         self.diagnostics: list[dict] = []
         self.image_root: Path | None = None
         self._style_numbering: dict | None = None
+        self.proposed: list[str] = []
+        self.suggested_page = False     # written in "suggesting" mode, so the proposals are the page
 
     def read(self, name: str) -> bytes:
         if name in self.cache:
@@ -488,6 +491,8 @@ def _walk(parent, runs: list, link: str | None, package: _Package, node_id: str)
                     image = package.add_image(element.get(f"{{{R}}}embed"), element.get(f"{{{R}}}link"), node_id)
                     if image:
                         runs.append(image)
+        elif tag == "ins" and not package.suggested_page:      # proposed, not accepted: a comment on the page, not a part of it
+            package.proposed += [t for t in [_paragraph_text(child).strip()] if t]
         elif tag in {"ins", "smartTag", "sdt", "sdtContent", "fldSimple"}:
             _walk(child, runs, link, package, node_id)
 
@@ -844,6 +849,8 @@ def snapshot_from_docx(path: str, tab_title: str | None = None, image_dir: str |
         if body is None:
             raise ValueError("DOCX is missing a document body")
         chosen = _select(_sections(body), tab_title.strip() if isinstance(tab_title, str) and tab_title.strip() else None, package, source.stem)
+        said = lambda path: sum(len(t.text or "") for _, blocks in chosen for block in blocks for t in block.findall(path, NS))
+        package.suggested_page = said(".//w:ins//w:t") > PROPOSED_SHARE * said(".//w:t")
         normalized = []
         tabs = []
         for index, (title, blocks) in enumerate(chosen):
@@ -854,6 +861,7 @@ def snapshot_from_docx(path: str, tab_title: str | None = None, image_dir: str |
         title = _document_title(package, source.stem)
         assets = package.assets
         diagnostics = package.diagnostics
+        proposed = package.proposed
     digest = hashlib.sha256(json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return {
         "snapshotId": str(uuid4()),
@@ -865,5 +873,6 @@ def snapshot_from_docx(path: str, tab_title: str | None = None, image_dir: str |
         "tabs": tabs,
         "normalized": normalized,
         "assets": assets,
+        "proposed": proposed,
         "diagnostics": diagnostics,
     }

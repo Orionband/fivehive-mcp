@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict
 
-from . import port, reading, repairs, session
-from .recheck import AUTHOR
+from . import clients, port, reading, repairs, session
+from .recheck import AUTHOR, asides
 from .fhm import arrange
 from .fhm.predraft import COVER_NOTE, LOST_TWINS, layout_lines
 from .fhm.parse import parse_document
@@ -15,6 +18,11 @@ from .survival import _said
 SPAN = 6000     # characters of a passage that may be rearranged in one reply
 LIMIT = 40      # repairs shown per document in one reply
 RESUMABLE = 24 * 3600   # seconds after which a closed chat's unfinished documents are no longer picked up
+
+
+SAVERS = 3      # documents saved at once; each save opens its page in a browser of its own
+
+_state = threading.RLock()      # those documents keep their entries in one file
 
 
 class Batch:
@@ -69,9 +77,41 @@ def open_batch(config) -> Batch:
     batch = Batch(_own(config))
     if not batch.path.exists():
         batch.save()        # a chat that starts with an import has nothing to take over
-    if batch.jobs and all(entry["saved"] for entry in batch.jobs.values()):
+    stale = batch.path.exists() and time.time() - batch.path.stat().st_mtime > RESUMABLE
+    if batch.jobs and (stale or all(entry["saved"] for entry in batch.jobs.values())):
         batch.jobs = {}
     return batch
+
+
+@contextmanager
+def _entry(config, name: str):
+    """One document's entry, read, changed and written while nobody else does."""
+    with _state:
+        batch = load(config)
+        yield batch.jobs[name]
+        batch.save()
+
+
+def job_named(config, number: str) -> str | None:
+    """The job behind a document number, which is what the replies call it."""
+    return load(config).jobs.get(number, {}).get("job")
+
+
+def standing(config) -> list[str]:
+    """One line for each document of this chat."""
+    out = []
+    for name, entry in load(config).jobs.items():
+        state = port.resolve_job(config, entry["job"])[1]
+        out.append(f"{name}: " + ("layout lost" if entry.get("layout") else f"{len(entry['open'])} repair(s) open" if entry["open"] else "not saved" if not entry["saved"]
+                                 else f"saved, {'checked' if entry.get('checked') else 'not checked'}, {state.get('editorUrl')}"))
+    return out
+
+
+def working(config) -> str:
+    """What to say when the work takes longer than a client waits for a reply."""
+    jobs = load(config).jobs
+    done = f"{sum(entry['saved'] for entry in jobs.values())} of {len(jobs)} documents are saved so far. " if jobs else ""
+    return f"STILL WORKING, nothing is lost. {done}Call port_status now: it waits for the rest and gives the reply this call would have given. Do not start anything again."
 
 
 PAGE = 23_000       # characters of outlines in one tool result
@@ -97,7 +137,7 @@ Go through each document once from top to bottom and write the entries as you go
 
 def layouts(config) -> list[str]:
     """The outlines of documents waiting for a layout, packed into pages."""
-    out, page = [], LAYOUT_HELP + "\n"
+    out, page, limit = [], LAYOUT_HELP + "\n", reading.TIGHT if clients.tight else PAGE
     for name, entry in load(config).jobs.items():
         if not entry.get("layout"):
             continue
@@ -106,7 +146,7 @@ def layouts(config) -> list[str]:
         lines = arrange.outline(found, state["contentType"]).split("\n")
         pictures = _pictures(root, found) if state["contentType"] == "mcq-set" else ""
         head = f"\n== {name} ({state['contentType']}){pictures}"
-        if len(page) + sum(map(len, lines)) > PAGE and len(page) > PAGE / 2:
+        if len(page) + sum(map(len, lines)) > limit and len(page) > limit / 2:
             out.append(page)
             page = ""
         page += head + "\n"
@@ -114,7 +154,7 @@ def layouts(config) -> list[str]:
         if suggested:
             page += "Suggested:\n" + suggested + "\n"
         for line in lines:
-            if len(page) + len(line) > PAGE:
+            if len(page) + len(line) > limit:
                 out.append(page)
                 page = f"== {name} (continued)\n"
             page += line + "\n"
@@ -346,51 +386,68 @@ def _source_prose(root) -> str:
     return path.read_text(encoding="utf-8") if path.exists() else ""
 
 
+def advance_all(config, documents: list[tuple[str, str, dict | None]], finish) -> list:
+    """Advance several (name, job, rejected) at once, in their order. An error takes the place of the reply it prevented."""
+    def one(document):
+        name, job, rejected = document
+        try:
+            return advance(config, name, job, finish, rejected)
+        except Exception as error:
+            return error
+    if len(documents) < 2:
+        return [one(d) for d in documents]
+    with ThreadPoolExecutor(max_workers=SAVERS) as pool:
+        return list(pool.map(one, documents))
+
+
 def advance(config, name: str, job: str, finish, rejected: dict | None = None) -> str:
     """Check one document; list what needs judgement, or save it."""
-    batch = load(config)
-    entry = batch.jobs[name]
     paced = _paced(config, job)
     if paced:
-        entry["disclose"].append(paced)
-        batch.save()
+        with _entry(config, name) as entry:
+            entry["disclose"].append(paced)
     checked = port.check(config, job)
     text = checked["_text"]
     root, state = port.resolve_job(config, job)
+    with _state:
+        entry = load(config).jobs[name]
     items = repairs.collect(text, checked["_findings"], entry["unnamed"], entry["settled"], state.get("notes", []))
     evident = [(i, i.evident) for i in items if i.kind == "answer" and i.evident]
     if evident:
         (root / "draft.md").write_text(repairs.apply(text, evident), encoding="utf-8", newline="\n")
-        entry["disclose"] += [f"answer {letter} was taken from the last line of the explanation, not marked in the source: {i.current[-90:]}" for i, letter in evident]
-        batch.save()
+        with _entry(config, name) as entry:
+            entry["disclose"] += [f"answer {letter} was taken from the last line of the explanation, not marked in the source: {i.current[-90:]}" for i, letter in evident]
         return advance(config, name, job, finish, rejected)
     if items:
-        entry["open"], shown = {}, []
-        for item in items[:LIMIT]:
-            if item.kind == "pictures":
-                assets = {i["n"]: i["assetId"] for i in state.get("images", [])}
-                item.hint = contact_sheet(root, [(int(n), assets.get(int(n), "")) for n in re.findall(r"\d+", item.current)], "image")
-                if not item.hint:
-                    continue
-            number = f'{name}.{entry["next"]}'
-            entry["next"] += 1
-            entry["open"][number] = asdict(item)
-            reason = (rejected or {}).get(repairs.signature(item))
-            shown.append(repairs.show(item, number) + (f"\n  your last reply was not used: {reason}" if reason else ""))
-        entry["text"] = text
-        batch.save()
+        shown = []
+        with _entry(config, name) as entry:
+            entry["open"] = {}
+            for item in items[:LIMIT]:
+                if item.kind == "pictures":
+                    assets = {i["n"]: i["assetId"] for i in state.get("images", [])}
+                    item.hint = contact_sheet(root, [(int(n), assets.get(int(n), "")) for n in re.findall(r"\d+", item.current)], "image")
+                    if not item.hint:
+                        continue
+                number = f'{name}.{entry["next"]}'
+                entry["next"] += 1
+                entry["open"][number] = asdict(item)
+                reason = (rejected or {}).get(repairs.signature(item))
+                shown.append(repairs.show(item, number) + (f"\n  your last reply was not used: {reason}" if reason else ""))
+            entry["text"] = text
         more = f"\n({len(items) - LIMIT} more after these)" if len(items) > LIMIT else ""
         return "\n".join(shown) + more
     result = finish(job)
-    entry["open"], entry["text"] = {}, text
-    entry["saved"] = bool(result.get("contentId"))
-    batch.save()
+    with _entry(config, name) as entry:
+        entry["open"], entry["text"] = {}, text
+        entry["saved"] = bool(result.get("contentId"))
     if not entry["saved"]:
         return "NOT SAVED: " + result["report"]
     lines = [f'SAVED {outline(text)}', f'  {result.get("editorUrl")}']
     if result["status"] != "staged":
         problems = re.findall(r"^- (.*\[field: .*)$", result["report"], re.M)
-        lines += [f"  rendering problem: {p}" for p in problems[:8]]
+        for p in problems[:8]:
+            # Nothing on a phone-width page is repaired by changing its text.
+            lines.append(f"  tell the user, nothing to repair: {p.split(' [field:')[0]}" if "(phone width)" in p else f"  rendering problem: {p}")
         if "WARNING: the saved copy" in result["report"]:
             lines.append("  the saved copy does not match the draft; call finish_port again")
     left = sum("Practice content" in f.message for f in checked["_findings"])
@@ -408,6 +465,10 @@ def advance(config, name: str, job: str, finish, rejected: dict | None = None) -
     if marked or silent > 2:
         lines.append("  tell the user: formulas are missing in the source itself and cannot be restored: "
                      + " and ".join(p for p in (f'{marked} places say "[equation]"' if marked else "", f"about {silent} sentences have a gap" if silent > 2 else "") if p))
+    proposed = port._read_json(root / "source.json", {}).get("proposed", [])
+    if proposed:
+        shown = "; ".join(f'"{p[:90]}"' for p in proposed[:4]) + (f" and {len(proposed) - 4} more" if len(proposed) > 4 else "")
+        lines.append(f"  tell the user: suggested edits the author has not accepted were left off the page: {shown}")
     lines += [f'  tell the user: the source stops mid-sentence: "...{cut}"' for cut in unfinished(text)]
     tell = [re.sub(r"^Line \d+: ", "", a).split(". ")[0] for a in checked["askUser"]] + entry["disclose"]
     lines += [f"  tell the user: {t}" for t in dict.fromkeys(tell)]
@@ -424,8 +485,26 @@ def _finished(config) -> list[tuple[str, str, str, str]]:
     return out
 
 
+def _pages(config) -> list[str]:
+    return reading.pages(_finished(config), reading.TIGHT if clients.tight else reading.PAGE)
+
+
+def _marked(batch: Batch, number: int, page: str) -> str:
+    """The page with a word after each part, kept with the documents the part is about."""
+    out, last = [], None
+    for n, part in enumerate(clients.parts(page), 1):
+        about = [name for name in re.findall(r"^(?:== )?(\d+)[ :]", part, re.M) if name in batch.jobs]
+        key, taken = f"{number}.{n}", {w for e in batch.jobs.values() for k, w in e.get("parts", {}).items() if k != f"{number}.{n}"}
+        word = clients.word(part, taken)
+        for name in {*about, *([last] if last else [])}:
+            batch.jobs[name].setdefault("parts", {})[key] = word
+        last = about[-1] if about else last
+        out.append(f"{part.rstrip()}\n[part {key}: {word}]")
+    return "\n".join(out)
+
+
 def read(config, page: int) -> str:
-    pages = reading.pages(_finished(config))
+    pages = _pages(config)
     if not 1 <= page <= len(pages):
         raise port.PortError(f"There are {len(pages)} pages to read.")
     batch = load(config)
@@ -438,8 +517,10 @@ def read(config, page: int) -> str:
         return "Not yet: this check comes last, and some documents are not saved." + _open_repairs(batch.jobs) + instructions(config)
     for entry in batch.jobs.values():
         entry["read"], entry["pages"] = sorted({*(entry.get("read") or []), page}), len(pages)
+    shown = _marked(batch, page, pages[page - 1]) if clients.tight else pages[page - 1]
     batch.save()
-    return f"Page {page} of {len(pages)}\n{pages[page - 1]}"
+    head = f"Page {page} of {len(pages)}\n"
+    return head + ("Each part ends in a word; give flag_lines every word you saw in seen. If your client cut something out, go on: flag_lines shows it again. Do not reread pages or open drafts for it.\n" if clients.tight else "") + shown
 
 
 def _span(name: str, entry: dict, lines: list[str], first: int, last: int, problem: str) -> tuple[str, str]:
@@ -471,14 +552,79 @@ def _rewrites_author(source: str, current: str, value: str) -> bool:
     return all(_said(part) in whole for part in repairs._unmarked(current).split("\n"))
 
 
-def flag(config, problems: list[dict], checked: list[str]) -> str:
+def _unseen(config, batch: Batch, checked: list[str], seen: list[str]) -> str:
+    """Parts of the check that did not reach the reader, shown again, for the documents said to be checked."""
+    words = {w for s in seen for w in re.findall(r"[a-z]{3,}", s.lower())}
+    lost: dict[str, str] = {}
+    for name in checked:
+        entry = batch.jobs.get(str(name).strip())
+        if not entry or len(entry.get("read") or []) < entry.get("pages", 1):
+            continue
+        entry["seen"] = sorted({*entry.get("seen", []), *words})
+        missing = {k: w for k, w in entry.get("parts", {}).items() if w not in entry["seen"]}
+        if missing and missing == entry.get("missing"):
+            entry["stuck"] = entry.get("stuck", 0) + 1
+        entry["missing"] = missing
+        if missing and entry.get("stuck", 0) < 2:
+            lost |= missing
+        elif missing:
+            entry["disclose"].append("parts of its last check did not reach the AI, so look over this page yourself")
+    if not lost:
+        return ""
+    if not any(e.get("seen") for e in batch.jobs.values()):
+        return "Nothing is recorded as checked yet: give in seen the word at the end of every part you read, such as maple from [part 1.2: maple]."
+    pages, again, size = _pages(config), [], 0
+    for key in sorted(lost, key=lambda k: [int(n) for n in k.split(".")]):
+        page, part = (int(n) for n in key.split("."))
+        found = clients.parts(pages[page - 1])[part - 1:part] if page <= len(pages) else []
+        if found and (not again or size + len(found[0]) < 2 * clients.PART):
+            again.append(f"{found[0].rstrip()}\n[part {key}: {lost[key]}]")
+            size += len(found[0])
+    return ("Not recorded as checked: your client cut these parts out before you saw them. Read them, then call flag_lines once more with the same documents "
+            "and these words in seen.\n" + "\n".join(again))
+
+
+def _drop_comments(config, batch: Batch, comments: list[str]) -> tuple[dict[str, list[int]], list[str]]:
+    """Take the lines a reader calls comments off their pages: (document -> line numbers), and what could not be done."""
+    gone: dict[str, list[int]] = {}
+    out = []
+    for label in comments:
+        name, _, number = label.strip().partition(":")
+        entry = batch.jobs.get(name)
+        path = port.resolve_job(config, entry["job"])[0] / "draft.md" if entry else None
+        offered = dict(asides(path.read_text(encoding="utf-8"))) if entry else {}
+        if not number.isdigit() or int(number) not in offered:
+            out.append(f"{label}: not one of the lines under Asides; if it is wrong, name it in problems")
+        elif int(number) not in gone.setdefault(name, []):
+            gone[name].append(int(number))
+            entry["disclose"].append(f'a comment to the writer was left off the page: "{offered[int(number)][:200]}"')
+    for name, numbers in gone.items():
+        path = port.resolve_job(config, batch.jobs[name]["job"])[0] / "draft.md"
+        lines = path.read_text(encoding="utf-8").split("\n")
+        text = "\n".join(line for n, line in enumerate(lines, 1) if n not in numbers)
+        path.write_text(text, encoding="utf-8", newline="\n")
+        batch.jobs[name]["saved"], batch.jobs[name]["text"] = False, text
+    return gone, out
+
+
+def flag(config, problems: list[dict], checked: list[str], comments: list[str] = (), seen: list[str] = (), finish=None) -> str:
     """Record which documents were rechecked, and reopen flagged lines as repairs showing their exact current text."""
     batch = load(config)
-    out = []
+    unseen = _unseen(config, batch, checked, seen)
+    missing = {name for name, entry in batch.jobs.items() if entry.get("missing") and entry.get("stuck", 0) < 2}
+    dropped, out = _drop_comments(config, batch, list(comments))
+
+    def moved(label: str) -> str:
+        """The line's number now that the comments above it are gone."""
+        name, colon, number = label.strip().partition(":")
+        return name + colon + re.sub(r"\d+", lambda m: str(int(m[0]) - sum(n < int(m[0]) for n in dropped.get(name, []))), number)
+    problems = [{**p, "line": moved(p["line"])} for p in problems if p["line"].strip() not in {f"{k}:{n}" for k, v in dropped.items() for n in v}]
     for name in checked:
         entry = batch.jobs.get(str(name).strip())
         if not entry:
             out.append(f"{name}: no such document")
+        elif str(name).strip() in missing:
+            continue
         elif len(entry.get("read") or []) < entry.get("pages", 1):
             out.append(f"{name}: not recorded as checked; open every page of read_ports first")
         else:
@@ -520,8 +666,12 @@ def flag(config, problems: list[dict], checked: list[str]) -> str:
         entry["open"][ident] = asdict(item)
         entry["saved"] = False
         out.append(repairs.show(item, ident))
+    # A page that only lost a comment is saved again right away; one with open repairs is saved with them.
+    again = [name for name in dropped if not batch.jobs[name]["open"]]
     batch.save()
-    return "\n".join(out)
+    replies = advance_all(config, [(name, batch.jobs[name]["job"], None) for name in again], finish)
+    out += [f"== {name}\n" + _told(reply, batch.jobs[name]["job"]) for name, reply in zip(again, replies)]
+    return "\n".join([*out, *([unseen] if unseen else [])])
 
 
 def entry_for(config, job: str) -> str | None:
@@ -548,6 +698,7 @@ def repair(config, replies: list[dict], finish) -> str:
             by_document.setdefault(name, []).append({**reply, "id": number})
         else:
             out.append(f"{number}: not an open repair")
+    ready, stale = [], set()
     for name, answers in by_document.items():
         entry = batch.jobs[name]
         root, _ = port.resolve_job(config, entry["job"])
@@ -555,7 +706,8 @@ def repair(config, replies: list[dict], finish) -> str:
         source = (root / "source.txt").read_text(encoding="utf-8") if (root / "source.txt").exists() else ""
         text = path.read_text(encoding="utf-8")
         if text != entry.get("text"):
-            out.append(f"== {name}\nThe draft was edited since these repairs were listed; here is the current list.\n" + advance(config, name, entry["job"], finish))
+            ready.append((name, entry["job"], None))
+            stale.add(name)
             continue
         accepted, rejected, unkeyed = [], {}, []
         for reply in answers:
@@ -637,13 +789,27 @@ def repair(config, replies: list[dict], finish) -> str:
             for item in sorted(unkeyed, key=lambda i: -i.line):
                 text = repairs.unkey(text, item)
         path.write_text(text, encoding="utf-8", newline="\n")
-        batch.save()
-        out.append(f"== {name}\n" + advance(config, name, entry["job"], finish, rejected))
-        batch = load(config)
+        ready.append((name, entry["job"], rejected))
+    batch.save()
+    replies = advance_all(config, ready, finish)
+    batch = load(config)
+    if clients.tight:       # the reply that listed these may have been cut
+        out += [f"== {name}, not answered yet\n" + "\n".join(repairs.show(repairs.Item(**item), number) for number, item in entry["open"].items())
+                for name, entry in batch.jobs.items() if entry["open"] and not entry["saved"] and name not in by_document]
+    for (name, job, rejected), reply in zip(ready, replies):
+        out.append(f"== {name}\n" + ("The draft was edited since these repairs were listed; here is the current list.\n" if name in stale else "") + _told(reply, job))
         # A line flagged by a reader is not something the checker would list again, so say what became of it.
         listed = {repairs.signature(repairs.Item(**item)) for item in batch.jobs[name]["open"].values()}
-        out += [f"NOT CHANGED, the line stays as it was: {reason}" for sign, reason in rejected.items() if sign not in listed]
+        out += [f"NOT CHANGED, the line stays as it was: {reason}" for sign, reason in (rejected or {}).items() if sign not in listed]
     return "\n\n".join(out)
+
+
+def _told(reply, job: str) -> str:
+    """A reply, or what stopped it without losing the work."""
+    if not isinstance(reply, Exception):
+        return reply
+    known = isinstance(reply, (port.PortError, ValueError)) or type(reply).__name__ == "ToolError"
+    return f'NOT SAVED. {reply if known else type(reply).__name__} Try once more with finish_port(job="{job}"); the work and finished uploads are kept.'
 
 
 def _open_repairs(jobs: dict) -> str:
@@ -664,6 +830,8 @@ def instructions(config) -> str:
 
 
 def _next_step(config, jobs: dict) -> str:
+    if not jobs:
+        return "\n\nNothing has been imported in this chat yet. Start with port_documents, or correct what the reply above names and call it again."
     unread = [name for name, entry in jobs.items() if entry.get("layout")]
     waiting = [number for entry in jobs.values() if not entry["saved"] for number in entry["open"]]
     if unread:
@@ -675,9 +843,11 @@ def _next_step(config, jobs: dict) -> str:
         return (f"\n\n{len(waiting)} repair(s) open: {', '.join(waiting)}. Answer all of them in one repair_ports call. For a formula or sentence send text: the same content with only "
                 "its notation fixed ($@...$ around math). For a yes-or-no question send answer: yes or no; yes makes the change for you. Never correct the author's values, answers or wording.")
     left = [name for name, entry in jobs.items() if not entry.get("checked")]
+    if left and all(jobs[name].get("parts") and len(jobs[name].get("read") or []) >= jobs[name].get("pages", 1) for name in left):
+        return (f"\n\nAll saved, NOT YET CHECKED: document{'s' * (len(left) > 1)} {', '.join(left)}. Every page was sent; finish with flag_lines: checked, seen, and any problems.")
     if left:
-        count = len(reading.pages(_finished(config)))
+        count = len(_pages(config))
         return (f"\n\nAll saved, NOT YET CHECKED: document{'s' * (len(left) > 1)} {', '.join(left)}. Call read_ports for "
                 f"{f'pages 1 to {count}, all in one turn' if count > 1 else 'page 1'} (a page can hold several documents). "
-                "Then call flag_lines once with every problem found and, in checked, the number of every document you went through. The port is not done until all are checked.")
+                "Then call flag_lines once with every problem found and, in checked, the number of every document you went through" + (", with the words of the parts in seen" if clients.tight else "") + ". The port is not done until all are checked.")
     return "\n\nDone. Report the saved links and everything marked \"tell the user\"."

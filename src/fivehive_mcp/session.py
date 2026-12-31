@@ -4,6 +4,8 @@ Each process holds a lock on a small file for as long as it lives. The lock goes
 work left behind can be told from work another chat is still doing."""
 from __future__ import annotations
 
+import os
+import re
 import uuid
 
 try:
@@ -30,7 +32,8 @@ def _lock(handle) -> bool:
 def current(config) -> str:
     key = str(config.data_dir)
     if key not in _mine:
-        name = uuid.uuid4().hex
+        # Calls from a command line are a process each; the name they share makes them one chat.
+        name = "named-" + re.sub(r"\W", "-", os.environ["FIVEHIVE_MCP_CHAT"])[:60] if os.getenv("FIVEHIVE_MCP_CHAT") else uuid.uuid4().hex
         root = config.data_dir / "sessions"
         root.mkdir(parents=True, exist_ok=True)
         handle = (root / f"{name}.lock").open("a+b")
