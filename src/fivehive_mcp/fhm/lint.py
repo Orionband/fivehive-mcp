@@ -456,6 +456,9 @@ def align(draft: Document, reference: Document, source_math_error_lines=()) -> l
             continue
         if not got and " ".join(ref) in removed_headings:
             continue
+        # An opening line that is now the page's title is shown there, not lost.
+        if not got and a1 == 0 and ref == text_tokens(str(draft.meta.get("title", ""))):
+            continue
         line = dl[b1] if b1 < len(dl) else (dl[-1] if dl else 1)
         source_line = rl[a1] if a1 < len(rl) else (rl[-1] if rl else 1)
         source_lines = set(rl[a1:a2]) or {source_line}
@@ -557,11 +560,13 @@ def _link_texts(text: str) -> str:
 
 def style_findings(doc: Document) -> list[Finding]:
     findings: list[Finding] = []
+    # An article that goes through several topics uses their numbers as its sections.
+    numbered = {m[1] for _, text, kind in _pieces(doc) if kind == "heading" for m in [re.search(r"(\d+\.\d+)", inline.plain_text(text, keep_math=False))] if m}
     for line, text, kind in _pieces(doc):
         if kind == "heading":
             if "$@" in text:
                 findings.append(Finding("must_fix", line, "Headings cannot contain LaTeX. Write the symbols as plain Unicode text in the heading."))
-            if TOPIC_HEADING_RE.match(inline.plain_text(text, keep_math=False)):
+            if len(numbered) < 3 and TOPIC_HEADING_RE.match(inline.plain_text(text, keep_math=False)):
                 findings.append(Finding("must_fix", line, "Do not use the topic number or title as a section header. Delete this heading line."))
             continue
         prose=prose_regions(text)
@@ -768,7 +773,9 @@ def image_findings(doc: Document, expected_images: list[int]) -> list[Finding]:
             findings.append(Finding("must_fix", line, f"[image {n}] does not exist in the source (images are 1-{max(expected_images) if expected_images else 0})."))
         elif doc.meta.get('type') not in {'mcq-set','frq-set'} and numbers.count(n) > 1 and line != next(l for k, l in seen if k == n):
             findings.append(Finding("must_fix", line, f"[image {n}] is used more than once."))
-    ordered = [n for n in numbers if n in expected_images]
+    # A solution moved to its question takes its pictures along, so only those between paragraphs have an order to keep.
+    seen = [(b["n"], b["line"]) for b in doc.blocks if b["t"] == "image"]
+    ordered = [n for n, _ in seen if n in expected_images]
     if doc.meta.get('type') not in {'mcq-set','frq-set'} and ordered != sorted(ordered):
         first = next(line for (n, line), nxt in zip(seen, seen[1:]) if nxt[0] < n)
         findings.append(Finding("must_fix", first, "Images are out of source order. Keep [image N] lines in increasing order."))

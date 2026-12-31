@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+import os
 import re
 import time
 import uuid
@@ -230,6 +232,56 @@ def start(config, *, snapshot: dict, content_type: str, destination: dict, title
             for i,q in enumerate(questions,1)]
         result['unassignedPassages']=[f'Lines {b["line"]}–{b["end"]}: {str(b.get("text",b["t"]))[:160]}' for b in document.blocks if b['t'] not in {'question','frq','directions','stimulus'}]
     return result
+
+
+def attach_key(config, job_id: str, key: dict) -> bool:
+    """Join an answer key that is a document of its own to the set it answers, and rebuild the draft. False if it answers something else."""
+    root, job = resolve_job(config, job_id)
+    source = _read_json(root / "source.json", {})
+    old = parse_document((root / "draft.md").read_text(encoding="utf-8"))
+    named = lambda items: [{**i, "nodeId": f'key-{i.get("nodeId")}'} for i in items]
+    joined = {**source, "answerKey": True, "normalized": source.get("normalized", []) + named(key.get("normalized", [])),
+              "assets": source.get("assets", []) + named(key.get("assets", []))}
+    predraft = build_predraft(joined, content_type=job["contentType"], title=old.meta.get("title"))
+    cards = [b for b in parse_document(predraft.text).blocks if b["t"] == "question"]
+    if sum(any(c["correct"] for c in b["choices"]) for b in cards) < 0.8 * len(cards):
+        return False
+    if old.meta.get("time"):
+        predraft.text = predraft.text.replace("\ntime:\n", f'\ntime: {old.meta["time"]}\n', 1)
+    _write_json(root / "source.json", joined)
+    for name in ("draft.md", "reference.md"):
+        (root / name).write_text(predraft.text, encoding="utf-8", newline="\n")
+    lines = {i["assetId"]: i.get("line") for i in predraft.images}
+    images = [{**i, "line": lines.get(i["assetId"])} for i in _source_images(joined)]
+    (root / "source.txt").write_text(_source_text(joined, images), encoding="utf-8", newline="\n")
+    job.update(images=images, notes=predraft.notes, sourceCoverage=predraft.coverage)
+    _record(root, job, "keyed")
+    from .port_tools import source_fragments
+    source_fragments(config, job_id)
+    return True
+
+
+def replaced_pictures(config, job_id: str, numbers: list[int]) -> None:
+    """Pictures whose whole content is now typed text need not appear on the page."""
+    root, job = resolve_job(config, job_id)
+    job["typedPictures"] = sorted({*job.get("typedPictures", []), *numbers})
+    _write_json(root / "job.json", job)
+
+
+def rearrange(config, job_id: str, layout) -> None:
+    """Rebuild a freshly imported draft with a layout the author model read off the source lines."""
+    root, job = resolve_job(config, job_id)
+    source = _read_json(root / "source.json", {})
+    old = parse_document((root / "draft.md").read_text(encoding="utf-8")).meta
+    predraft = build_predraft(source, content_type=job["contentType"], title=old.get("title"), layout=layout)
+    if old.get("time"):
+        predraft.text = predraft.text.replace("\ntime:\n", f'\ntime: {old["time"]}\n', 1)
+    for name in ("draft.md", "reference.md"):
+        (root / name).write_text(predraft.text, encoding="utf-8", newline="\n")
+    lines = {i["assetId"]: i.get("line") for i in predraft.images}
+    job["images"] = [{**i, "line": lines.get(i["assetId"])} for i in job["images"]]
+    job.update(notes=predraft.notes, sourceCoverage={**predraft.coverage, "arrangedTables": layout.tables})
+    _record(root, job, "arranged")
 
 
 # ---------------------------------------------------------------- draft text
@@ -471,7 +523,8 @@ def check(config, job_id=None) -> dict:
     covered=covered_originals(fixed,derivatives)
     old_images = {i['assetId']:i for i in job.get('images', [])}
     job['images'] = [{**i,'line':old_images.get(i['assetId'],{}).get('line')} for i in original_images]+used_crops
-    expected_images=[i['n'] for i in original_images]+[e['n'] for e in used_crops]
+    typed = {n for n in job.get('typedPictures', []) if f'[image {n}]' not in fixed}
+    expected_images=[i['n'] for i in original_images if i['n'] not in typed]+[e['n'] for e in used_crops]
     findings = lint(fixed, reference, expected_images,
                     source_math_error_lines=_source_math_errors(reference))
     findings=[f for f in findings if not any(f.message.startswith(f'Source image {n} is missing.') for n in covered)]
@@ -480,7 +533,7 @@ def check(config, job_id=None) -> dict:
     rubric_rows=job.get('sourceCoverage',{}).get('rubricRows',{})
     from .fhm.assessment_coverage import findings as assessment_findings
     findings += assessment_findings(root,source,job['contentType'],fixed,rubric_rows)
-    expected_tables = sum(n.get('kind')=='table' and n.get('nodeId') not in rubric_rows for n in source.get('normalized', []))
+    expected_tables = sum(n.get('kind')=='table' and n.get('nodeId') not in rubric_rows for n in source.get('normalized', [])) - job.get('sourceCoverage',{}).get('arrangedTables',0)
     if expected_tables and job['contentType']=='article':
         actual_tables = _table_count(fixed)
         if actual_tables < expected_tables:
@@ -600,7 +653,10 @@ def _source_bytes(root: Path, asset: dict) -> bytes:
                     break
         if data is None:
             raise PortError(f"Source image {asset_id} redirected too many times.")
-    cached.write_bytes(data)
+    # A picture used twice is fetched by two threads; neither may see the other's half-written file.
+    partial = cached.with_name(f"{cached.name}.{os.getpid()}.{threading.get_ident()}")
+    partial.write_bytes(data)
+    os.replace(partial, cached)
     return data
 
 
@@ -972,7 +1028,8 @@ def finish(config, client, job_id=None, accept_remaining: bool = False, render_c
         if saved.get("previewUrl"):
             result["previewUrl"] = saved["previewUrl"]
             staging["previewUrl"] = saved["previewUrl"]
-        readback_ok = (saved_content == content)
+        # The website may add fields of its own, such as a test's listing name; everything sent must come back unchanged.
+        readback_ok = isinstance(saved_content, dict) and {k: saved_content.get(k) for k in content} == content
     except PortError:
         raise
     except Exception:

@@ -182,13 +182,7 @@ def test_math_table_becomes_katex_array_and_prose_table_stays_native():
             [cell("Ada"), cell("Guide")],
         ], "prose-table"),
     ])
-    assert r"""$@\begin{array}{|c|c|}
-\hline
-x & 2\\
-\hline
-y & \theta\\
-\hline
-\end{array}$""" in draft.text
+    assert r"$@\begin{array}{|c|c|} \hline x & 2\\ \hline y & \theta\\ \hline \end{array}$" in draft.text
     assert """| Name | Role |
 |---|---|
 | Ada | Guide |""" in draft.text
@@ -488,7 +482,7 @@ def test_single_bold_bullet_stays_a_bullet():
 
 
 def test_bold_paragraph_label_still_becomes_subheading():
-    draft, _ = draft_of([paragraph("", node_id="p", runs=[run("Overview\n", bold=True)])])
+    draft, _ = draft_of([paragraph("Main", node_id="h", style="HEADING_1"), paragraph("", node_id="p", runs=[run("Overview\n", bold=True)])])
     assert "## Overview" in draft.text
 
 

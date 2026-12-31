@@ -205,17 +205,17 @@ def test_tab_punctuation_normalizes_only_when_selection_is_unique():
     with pytest.raises(Exception,match='ambiguous'):_google_tab_ids(document,'07 sample topic')
 
 
-def test_unescaped_math_names_are_reviewed_without_guessing_a_repair():
+def test_unescaped_math_names_are_repaired_but_words_in_text_are_kept():
     text=HEAD+r'Compare $@\dfrac{pi}{2}$ with $@\text{pi}$.'
     findings=lint(text,text)
     assert any(f.code=='MATH_NAME_REVIEW' and f.kind=='optional' for f in findings)
     from fivehive_mcp.fhm.autofix import autofix_text
-    assert autofix_text(text)[0]==text
+    assert autofix_text(text)[0]==HEAD+r'Compare $@\dfrac{\pi}{2}$ with $@\text{pi}$.'
 
 
 def test_unchanged_check_does_not_instruct_another_identical_retry(tmp_path):
     config=SimpleNamespace(data_dir=tmp_path)
-    result=port.start(config,snapshot=snapshot([paragraph('A stray $ remains.')]),
+    result=port.start(config,snapshot=snapshot([paragraph(r'$@\begin{array}{cc}a&b&c\\d&e&f&g\end{array}$')]),
                       content_type='article',destination={'subjectSlug':'s','unitId':'u'})
     port.check(config,result['job'])
     repeated=port.check(config,result['job'])

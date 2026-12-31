@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 
 from .inline import escape_text
-from .syntax import PROTECTED, SPAN, residual, normalize_math
+from .syntax import CURRENCY, PROTECTED, recovered
 
 SUP_O, SUP_C, SUB_O, SUB_C = "\ue000", "\ue001", "\ue002", "\ue003"
 MARK_SPACE = "\ue004"
@@ -24,22 +24,27 @@ Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu""".split())
 FUNCTIONS = ("arcsin", "arccos", "arctan", "sin", "cos", "tan", "sec", "csc", "cot", "ln", "log", "det", "lim", "max", "min", "exp")
 GREEK = {"α": r"\alpha", "β": r"\beta", "γ": r"\gamma", "δ": r"\delta", "ε": r"\varepsilon", "θ": r"\theta", "λ": r"\lambda",
          "μ": r"\mu", "π": r"\pi", "ρ": r"\rho", "σ": r"\sigma", "τ": r"\tau", "φ": r"\phi", "ω": r"\omega",
-         "Δ": r"\Delta", "Σ": r"\Sigma", "Ω": r"\Omega", "Θ": r"\Theta", "Φ": r"\Phi", "Π": r"\Pi"}
+         "Δ": r"\Delta", "Σ": r"\Sigma", "Ω": r"\Omega", "Ψ": r"\Psi", "ψ": r"\psi", "Γ": r"\Gamma", "Θ": r"\Theta", "Φ": r"\Phi", "Π": r"\Pi"}
 SYMBOLS = {"−": "-", "–": "-", "±": r"\pm", "≤": r"\leq", "≥": r"\geq", "≠": r"\neq", "×": r"\times", "·": r"\cdot",
            "÷": r"\div", "∞": r"\infty", "→": r"\to", "⟨": r"\langle ", "⟩": r"\rangle", "‖": r"\|", "≈": r"\approx",
            "∝": r"\propto", "∴": r"\therefore", "⊥": r"\perp", "∥": r"\parallel", "∩": r"\cap", "∪": r"\cup",
-           "°": r"^{\circ}", "′": r"^{\prime}", "…": r"\ldots", "%": r"\%", "#": r"\#", "&": r"\&",
-           "↔": r"\leftrightarrow", "←": r"\leftarrow", "⇌": r"\rightleftharpoons", "⇒": r"\Rightarrow", "⇔": r"\Leftrightarrow"}
+           "°": r"^{\circ}", "∘": r"\circ", "′": r"^{\prime}", "…": r"\ldots", "%": r"\%", "#": r"\#", "&": r"\&",
+           "↔": r"\leftrightarrow", "←": r"\leftarrow", "⇌": r"\rightleftharpoons", "⇒": r"\Rightarrow", "⇔": r"\Leftrightarrow",
+           "∈": r"\in", "ℤ": r"\Integer", "ℝ": r"\Real", "ℕ": r"\Natural", "∂": r"\partial", "∇": r"\nabla", "∑": r"\sum", "∫": r"\int"}
 SUPERSCRIPTS = {"⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9", "⁺": "+", "⁻": "-", "ⁿ": "n"}
 SUBSCRIPTS = {"₀": "0", "₁": "1", "₂": "2", "₃": "3", "₄": "4", "₅": "5", "₆": "6", "₇": "7", "₈": "8", "₉": "9", "ₓ": "x", "ᵧ": "y", "₊": "+", "₋": "-", "ₙ": "n", "ᵢ": "i"}
-UNICODE_MATH = set(GREEK) | set(SUPERSCRIPTS) | set(SUBSCRIPTS) | set("±≤≥≠×·÷∞→↔←⇌⇒⇔⟨⟩‖≈∝∴⊥∥∩∪√⁄\u20d7")
+UNICODE_MATH = set(GREEK) | set(SUPERSCRIPTS) | set(SUBSCRIPTS) | set("∈ℤℝℕ∂∇∑∫±≤≥≠×·÷∞→↔←⇌⇒⇔⟨⟩‖≈∝∴⊥∥∩∪√⁄\u20d7")
 UNITS = {"μm": r"\mu m", "nm": "nm", "mm": "mm", "cm": "cm", "km": "km", "kg": "kg", "mg": "mg", "mL": "mL", "kJ": "kJ",
          "kPa": "kPa", "atm": "atm", "mol": "mol", "Hz": "Hz", "°C": r"^{\circ}C", "g": "g", "L": "L", "J": "J"}
-UNITS.update({'µm':r'\mu m','m':'m','s':'s','mV':'mV','V':'V','N':'N','Pa':'Pa','bar':'bar','bars':'bars'})
+UNITS.update({'µm':r'\mu m','m':'m','s':'s','mV':'mV','V':'V','N':'N','Pa':'Pa','bar':'bar','bars':'bars','M':'M','K':'K','rad':'rad','min':'min'})
 NUMBER_EXEMPT_BEFORE = {"unit", "topic", "question", "questions", "chapter", "section", "figure", "table", "part",
                         "page", "step", "problem", "lesson", "module", "week", "day", "grade", "ap", "frq", "mcq", "no.", "number",
                         "pages", "grades", "p.", "pp.", "fig.", "ch.", "vol.", "art."}
-YEAR = r"(?:1[89]|20)\d\d"
+# "Cell B" and "Inhibitor A" name things; the letter is not a variable.
+LABELLED = set("""answer choice option diagram figure cell compound inhibitor type group sample trial solution plant vitamin photosystem
+region table graph model reaction beaker flask student researcher scientist species population allele strain enzyme protein
+substance molecule element container box part parts physics calculus case scenario step phase stage event experiment treatment test hepatitis curve""".split())
+YEAR = r"(?:1[4-9]|20)\d\d"
 
 
 def _exempt_number(prev_word: str) -> bool:
@@ -145,6 +150,7 @@ _SUBDIGITS = "₀₁₂₃₄₅₆₇₈₉"
 _CHEM_RE = re.compile(
     r"(?<![A-Za-z0-9])((?:" + _CHEM_ATOM + r"(?:\d+|[" + _SUBDIGITS + r"]+|" + SUB_O + r"\d+" + SUB_C + r")?)+)"
     r"((?:[⁰¹²³⁴⁵⁶⁷⁸⁹]*[⁺⁻])|(?:" + SUP_O + r"\d*[+\-−]" + SUP_C + r"))?(?![A-Za-z0-9" + SUB_O + SUP_O + r"])")
+_COUNTED_RE = re.compile(r"(?<![\w.])(\d{1,2})((?=[^\s]*[" + _SUBDIGITS + SUB_O + r"])(?:" + _CHEM_ATOM + r"(?:[" + _SUBDIGITS + r"]+|" + SUB_O + r"\d+" + SUB_C + r")?)+)(?![A-Za-z0-9" + SUB_O + SUP_O + r"])")
 _BOND_RE = re.compile(r"(?<![A-Za-z0-9])([A-Z][a-z]?)([–=≡−-])([A-Z][a-z]?)(?![A-Za-z0-9])")
 
 
@@ -189,6 +195,10 @@ def replace_chemistry(s: str, ph: Placeholders) -> str:
             return ph.add(r"\ce{" + m.group(1) + symbol + m.group(3) + "}")
         return m.group(0)
     s = _BOND_RE.sub(bond, s)
+    # A coefficient belongs to its formula: 6H2O.
+    s = _COUNTED_RE.sub(lambda m: ph.add(latex.replace(r"\ce{", r"\ce{" + m[1], 1)) if (latex := chem_latex(m[2], "")) else m[0], s)
+    # Ions whose charge was typed on the line: H+, Na+, K+.
+    s = re.sub(r"(?<![A-Za-z0-9+\-])(H|Li|Na|K|Rb|Cs|Ag)\+(?![A-Za-z0-9+=])", lambda m: ph.add(r"\ce{" + m[1] + "+}"), s)
 
     def chem(m):
         if m.end() < len(s) and s[m.end()] == ":":
@@ -313,6 +323,13 @@ def _operand_right(s: str, i: int) -> int:
 
 
 def _replace_fractions(s: str, ph: Placeholders) -> str:
+    # Exports flatten a stacked fraction to "(numerator)/(denominator)".
+    i = s.find(")/(")
+    while i >= 0:
+        start, end = _balanced_start(s, i + 1), _balanced_end(s, i + 2)
+        if start >= 0 and end > 0 and not (start and s[start - 1].isalpha()):
+            s = s[:i + 1] + "⁄" + s[i + 2:]
+        i = s.find(")/(", i + 1)
     while "⁄" in s:
         j = s.index("⁄")
         left = _operand_left(s, j)
@@ -350,7 +367,7 @@ def _replace_roots(s: str, ph: Placeholders) -> str:
 
 _NUMBER_RE = re.compile(r"[+\-−–]?\d+(?:\.\d+)?(?:,\d{3})*(?:\.\d+)?%?")
 _COORD_RE = re.compile(r"[(\[]\s*[+\-−–]?[\w.]+(?:\s*,\s*[+\-−–]?[\w.]+)+\s*[)\]]")
-_FUNC_CALL_RE = re.compile(r"(?:[A-Za-z]|" + "|".join(FUNCTIONS) + r")(?:" + SUB_O + r"[^" + SUB_C + r"]*" + SUB_C + r"|[₀-₉ₓᵧ]+)?(?:" + SUP_O + r"[^" + SUP_C + r"]*" + SUP_C + r")?\([^()\s]*(?:\([^()\s]*\)[^()\s]*)*\)")
+_FUNC_CALL_RE = re.compile(r"(?:[A-Za-z]|" + "|".join(FUNCTIONS) + r")(?:" + SUB_O + r"[^" + SUB_C + r"]*" + SUB_C + r"|[₀-₉ₓᵧ]+)?(?:" + SUP_O + r"[^" + SUP_C + r"]*" + SUP_C + r")?['’′]*\([^()\s]*(?:\([^()\s]*\)[^()\s]*)*\)")
 _STRONG_CHARS = set("=<>^|−°") | UNICODE_MATH | {SUP_O, SUB_O, PH}
 _OPERATORS = {"+", "-", "−", "=", "×", "·", "≤", "≥", "≠", "±", "<", ">", "→", "≈"}
 _HYPHEN_VAR = re.compile(r"^([a-z]{1,2})-(values?|value|axis|axes|plane|coordinates?|intercepts?|components?|direction)$")
@@ -360,6 +377,11 @@ def _is_strong(core: str) -> bool:
     if any(c in _STRONG_CHARS for c in core):
         return True
     if _FUNC_CALL_RE.fullmatch(core) or _COORD_RE.fullmatch(core):
+        return True
+    # "f(x-2)+3", "f(x)-3g(x)": terms joined by signs, at least one of them a function's value.
+    terms = re.split(r"(?<=[\w)])[+\-−*](?![^(]*\))", core)
+    calls = [bool(_FUNC_CALL_RE.fullmatch(re.sub(r"^\d+(?:\.\d+)?", "", t))) for t in terms]
+    if len(terms) > 1 and any(calls) and all(c or re.fullmatch(r"\d+(?:\.\d+)?[a-z]?|[a-z]", t) for c, t in zip(calls, terms)):
         return True
     if re.fullmatch(r"\d+[a-z]", core) or re.fullmatch(r"[+\-−]?\d+(?:\.\d+)?[+\-−][\w.]+(?:[+\-−][\w.]+)*", core):
         return True
@@ -411,6 +433,9 @@ def _classify(core: str, prev_word: str, next_word: str, quoted: bool, bold: boo
             pieces.append(("text", chem_word.group(2)))
         return pieces
     if core in FUNCTIONS:
+        # "max reaction rate" and "min" are English unless something mathematical is beside them.
+        if core in {"max", "min", "exp", "sec", "log", "lim", "det"} and not re.match(r"[\d(=]|[A-Za-z]$", next_word) and prev_word not in _OPERATORS:
+            return [("text", core)]
         return [("math", core)]
     if re.fullmatch(r"[+\-−][A-Za-z]", core):
         return [("math", core)]
@@ -421,12 +446,15 @@ def _classify(core: str, prev_word: str, next_word: str, quoted: bool, bold: boo
         return [("op", core)]
     if re.fullmatch(rf"{YEAR}[-–]{YEAR}|(?:1[89]|20)\d0s", core) or (_exempt_number(prev_word) and re.fullmatch(r"\d+[-–]\d+", core)):
         return [("text", core)]
+    spread = re.fullmatch(r"(\d+(?:\.\d+)?)([-–])(\d+(?:\.\d+)?)", core)
+    if spread and spread[2] == "–":
+        return [("math", spread[1]), ("text", "–"), ("math", spread[3])]
     if _NUMBER_RE.fullmatch(core):
         if _exempt_number(prev_word) or re.fullmatch(YEAR, core):
             return [("text", core)]
         return [("math", core)]
     if re.fullmatch(r"[A-Za-z]", core):
-        if prev_word.lower().strip(':') in {'answer', 'choice', 'option', 'diagram', 'figure'}:
+        if prev_word.lower().strip(':') in LABELLED:
             return [('text', core)]
         if core == 'a' and next_word != '=':
             return [('text',core)]
@@ -454,23 +482,72 @@ def _classify(core: str, prev_word: str, next_word: str, quoted: bool, bold: boo
         lead = re.match(r"^([A-Za-z]{2,})(?=[=<>≤≥≠‖√" + PH + "])", core)
         if lead and lead.group(1) not in FUNCTIONS:
             return [("text", lead.group(1)), ("math", core[lead.end():])]
-        trail = re.search(r"(?<=[=<>≤≥≠])([A-Za-z]{3,}(?:\s[A-Za-z]+)*)$", core)
+        trail = re.search(r"(?<=[=<>≤≥≠)" + "\ue100-\ue1ff" + r"])([A-Z]?[a-z]{2,}[A-Za-z]*(?:\s[A-Za-z]+)*)$", core)
         if trail:
             return [("math", core[:trail.start()]), ("text", trail.group(1))]
         return [("math", core)]
     return [("text", core)]
 
 
+_UNIT = "(?:" + "|".join(re.escape(u) for u in sorted(UNITS, key=len, reverse=True) if u.isascii()) + ")"
+_UNIT_POWER = _UNIT + "(?:" + SUP_O + "[-−]?\\d" + SUP_C + ")?"
+_COMPOUND_UNIT = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?) ?(" + _UNIT_POWER + "(?:/" + _UNIT_POWER + r")+)(?![\w])")
+
+
+def _group_brackets(s: str, ph: Placeholders) -> str:
+    """Intervals, points and concentrations are one expression however they are spaced: [0, (1)/(2)], (a, b), [HB+]."""
+    i = 0
+    while i < len(s):
+        if s[i] in "([" and not (i and (s[i - 1].isalnum() or s[i - 1] in "\\]")):
+            depth = 0
+            for j in range(i, min(len(s), i + 90)):
+                depth += (s[j] in "([") - (s[j] in ")]")
+                if not depth:
+                    break
+            inner = s[i + 1:j]
+            words = re.sub(r"(?<![A-Za-z])(?:" + "|".join(FUNCTIONS) + r")(?![a-z])", "", inner)
+            if not depth and s[j] in ")]" and not re.search(r"[A-Za-z]{2,}|[.;:?!](?!\d)", words) and (
+                    "," in inner and all(part.strip() for part in inner.split(","))
+                    or s[i] == "[" and (re.fullmatch(PH + ".|[A-Z]", inner))):
+                group = ph.add(formula(s[i:j + 1], ph))
+                s = s[:i] + group + s[j + 1:]
+                i += len(group)
+                continue
+        i += 1
+    return s
+
+
+_UNIT_PRODUCT = rf"{_UNIT}(?: ?[·⋅] ?{_UNIT})*"
+_UNIT_QUOTIENT = re.compile(rf"(?<![\w.])(-?\d+(?:\.\d+)?) (?:\(({_UNIT_PRODUCT})\)|({_UNIT_PRODUCT})) ?/ ?(?:\(({_UNIT_PRODUCT})\)|({_UNIT}))(?![\w·⋅])")
+
+
+def _unit_quotient(m) -> str:
+    """A number with units over units: 0.0831 (L · bars)/(mol · K). Unit names are upright, never variables."""
+    if not re.search("[·⋅]", m[0]):
+        return r"\qty{" + m[1] + "}{" + (m[2] or m[3]) + "/" + (m[4] or m[5]) + "}"
+    top, bottom = (r"\cdot".join(r"\text{" + unit + "}" for unit in re.split(r" ?[·⋅] ?", part)) for part in (m[2] or m[3], m[4] or m[5]))
+    return r"\qty{" + m[1] + r"}{\dfrac{" + top + "}{" + bottom + "}}" if m[2] else r"\qty{" + m[1] + "}{" + top + "/" + (f"({bottom})" if m[4] else bottom) + "}"
+
+
 def _prepass(s: str, ph: Placeholders) -> str:
+    # "5’ to 3’": a number with a prime, such as the ends of a strand, not a closing quote.
+    if not re.search(r"[‘'“\"]\d", s):
+        s = re.sub(r"(?<![\w.’'])(\d)[’'′](?=\s*(?:$|[→\-–—.,;)]|[a-zA-Z→]))(?!s\b)", lambda m: ph.add(m[1] + "'"), s)
+    # An inverse function whose superscript was flattened: cos-1(x).
+    s = re.sub(r"\b(sin|cos|tan|sec|csc|cot|f|g|h)[-−–]1(?=\()", lambda m: m[1] + SUP_O + "-1" + SUP_C, s)
     s = re.sub(f"[{SUP_O}{SUB_O}][^{SUP_C}{SUB_C}]*[{SUP_C}{SUB_C}]", lambda m: m.group(0).replace(" ", MARK_SPACE), s)
     s = replace_chemistry(s, ph)
     s = re.sub(r"(?<![\w.])(\d+) ?x ?(\d+)(?: ?x ?(\d+))?(?![\w])",
                lambda m: ph.add(r"\times ".join(g for g in m.groups() if g)), s)
     s = re.sub(r"(?<![\w/.])(\d+)/(\d+)(?![0-9/A-Za-z])", lambda m: ph.add(r"\dfrac{" + m.group(1) + "}{" + m.group(2) + "}"), s)
+    s = _UNIT_QUOTIENT.sub(lambda m: ph.add(_unit_quotient(m)), s)
     s = _replace_fractions(s, ph)
     s = _replace_roots(s, ph)
+    s = _group_brackets(s, ph)
+    s = _COMPOUND_UNIT.sub(lambda m: ph.add(r"\qty{" + m[1].replace("−", "-") + "}{" + _marker_groups(m[2], lambda k, x: ("^" if k == "sup" else "_") + "{" + x.replace("−", "-") + "}") + "}"), s)
     s = re.sub(r"(?<![\w.])(\d+(?:\.\d+)?(?:[-–]\d+(?:\.\d+)?)?) (" + "|".join(re.escape(u) for u in sorted(UNITS, key=len, reverse=True)) + r")(?![\w])",
                lambda m: ph.add(r"\qty{" + m.group(1).replace("–", r"\text{–}").replace("-", r"\text{–}") + "}{" + UNITS[m.group(2)] + "}"), s)
+    s = re.sub(r"(?<![\w.])(\d+(?:\.\d+)?)(µm|μm|nm|mm|cm|km|kg|mg|mL|mV|kJ|kPa|atm|mol)(?![\w])", lambda m: ph.add(r"\qty{" + m[1] + "}{" + UNITS[m[2]] + "}"), s)
     return s
 
 
@@ -483,33 +560,128 @@ def _starts_with_operator(text: str) -> bool:
     return bool(re.match(r"^[=+\-−<>≤≥≠±×·→⟩)]", text))
 
 
-def convert_prose(s: str, bold: bool = False) -> str:
-    """Prose with markers -> escaped FHM inline text with $@...$ math."""
-    s = normalize_math(s)
-    protected = list(PROTECTED.finditer(s)) + list(SPAN.finditer(s))
-    # Currency is source prose; never turn its amount into a second math span.
-    from .syntax import CURRENCY
-    protected += list(CURRENCY.finditer(s))
-    if protected:
-        out, pos = [], 0
-        for m in sorted(protected, key=lambda m: (m.start(), -m.end())):
-            if m.start() < pos: continue
-            out.extend((convert_prose(s[pos:m.start()], bold), m[0]))
+_NUMBERED_NAMES = re.compile(r"\b(?:Questions?|Problems?|Topics?|Units?|Sections?|Figures?|Chapters?|Lessons?|Steps|Parts)\s\d+(?:\.\d+)?(?:(?:,|,? (?:and|or|to|through)|\s?[-–—])\s?\d+(?:\.\d+)?)+", re.I)
+_ABBREVIATION = re.compile(r"(?<![\w.])[A-Za-z](?:\.[A-Za-z])+\.(?!\w)")
+_ENUMERATOR = re.compile(r"(?<![\w(\[{$@\\])(\(?)([A-Za-z])\)(?=[\s,.;:]|$)")
+
+
+def _enumerators(s: str) -> set[str]:
+    """Letters that count off parts, "(a) find x, (b) sketch it" or "because A) ... and B) ...", as they are written."""
+    marks = [(m[1], m[2], m.start()) for m in _ENUMERATOR.finditer(s)]
+    out = set()
+    for opening in {"(", ""}:
+        letters = [letter for o, letter, _ in marks if o == opening]
+        for first in "aA":
+            expected = ord(first)
+            for letter in letters:
+                expected += letter == chr(expected)
+            if expected - ord(first) > 1:
+                out |= {f"{opening}{chr(c)})" for c in range(ord(first), expected)}
+    # A bracket nobody opened can only close such a letter; so can one that opens the line.
+    out |= {f"{letter})" for o, letter, at in marks if not o and s.count("(", 0, at) <= s.count(")", 0, at)}
+    lead = re.match(r"\s*(?:and|or)\s+(\([a-z]\)) [a-z]", s)
+    return out | ({lead[1]} if lead else set())
+
+
+def convert_pieces(s: str, bold: bool = False) -> list[tuple[str, str]]:
+    """Source paragraph text -> [("text", escaped FHM) | ("math", LaTeX)]."""
+    out = []
+    # Typed <sub> and <sup> tags mean what the formatting would have meant.
+    s = re.sub(r"<(su[bp])>([^<>]*)</\1>", lambda m: (SUB_O if m[1] == "sub" else SUP_O) + m[2] + (SUB_C if m[1] == "sub" else SUP_C), s, flags=re.I)
+    counted = _enumerators(s)
+    for kind, value in recovered(s):
+        if kind == "math":
+            out.append(("math", re.sub(f"[{SUP_O}{SUB_O}]([^{SUP_C}{SUB_C}]*)[{SUP_C}{SUB_C}]",
+                                       lambda m: ("^" if m[0][0] == SUP_O else "_") + "{" + m[1] + "}", value)))
+            continue
+        pos = 0
+        names = [m for m in _ENUMERATOR.finditer(value) if m[0] in counted]
+        for m in sorted([*PROTECTED.finditer(value), *CURRENCY.finditer(value), *_NUMBERED_NAMES.finditer(value), *_ABBREVIATION.finditer(value), *names], key=lambda m: (m.start(), -m.end())):
+            if m.start() < pos:
+                continue
+            out += _prose(value[pos:m.start()], bold) + [("text", m[0])]
             pos = m.end()
-        out.append(convert_prose(s[pos:], bold))
-        return ''.join(out)
-    if '$' in s:
-        return s  # unresolved source math: preserve it for the checker
-    # Emoji presentation selector after a math symbol (as in "↔️") is not math.
+        out += _prose(value[pos:], bold)
+    return join_formulas(_article_or_variable(out))
+
+
+def _article_or_variable(pieces: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The "a" of "a and b" or "a, b, and c" is listed among variables, so it is one."""
+    out = list(pieces)
+    single = lambda k: 0 <= k < len(out) and out[k][0] == "math" and re.fullmatch(r"[a-z]", out[k][1])
+    for k in range(len(out) - 1, -1, -1):
+        if out[k][0] != "text":
+            continue
+        text = out[k][1]
+        before = re.search(r"(?<![\w'’-])a(?=(?:,| and| or|, and) $)", text) if single(k + 1) else None
+        after = re.match(r"(?:,|,? and|,? or) (a)(?=[\s,.;:)]*(?:$|[,.;:)]| (?:is|are|in|as|for)\b))", text) if single(k - 1) else None
+        at = before.start() if before else after.start(1) if after else None
+        if at is not None:
+            out[k:k + 1] = [p for p in [("text", text[:at]), ("math", "a"), ("text", text[at + 1:])] if p[1]]
+    return out
+
+
+# Two or more statements ended by semicolons are program text; "x = 7;" in one is not an equation.
+_CODE = re.compile(r"(?:(?:[A-Za-z_][\w.<>\[\]]*\s+)?[A-Za-z_][\w.\[\]]*\s*(?:[-+*/%]?=[^;=]+|\([^;]*\)|\+\+|--)\s*;\s*){2,}")
+
+
+# Commands typed or left without their backslash. Touching a number or bracket, they can only be the symbol.
+_SPELLED = {"implies": "⇒", "approx": "≈", "leq": "≤", "geq": "≥", "neq": "≠", "times": "×", "cdot": "·", "infty": "∞", "lt": "<", "gt": ">"}
+_SPELLED_RE = re.compile(r"(?<=[\d)\]}])(%s)(?=[\d(\[{=\-])|(?<=[\w)] )(lt|gt)(?= -?[\d(]| [a-z]\b)" % "|".join(_SPELLED))
+
+
+def _prose(s: str, bold: bool) -> list[tuple[str, str]]:
+    s = _SPELLED_RE.sub(lambda m: _SPELLED[m[0]], s)
+    code = _CODE.search(s)
+    if code and re.search(r"[()\[\].%]|\b(?:int|double|String|boolean|char|var|let|const)\b", code[0]):
+        return (_prose(s[:code.start()], bold) + [("text", "`" + code[0].strip() + "`" + (" " if code[0][-1:].isspace() else ""))]
+                + _prose(s[code.end():], bold))
+    # A dollar sign standing alone between words is neither money nor a delimiter.
+    s = re.sub(r"(?<=\s)\$(?=\s)\s?", "", s)
     s = re.sub("([" + re.escape("".join(UNICODE_MATH)) + "])\ufe0f", r"\1", s)
     out = []
     for kind, text in prose_pieces(s, bold):
         if kind == "math":
-            out.append("$@" + text + "$")
+            out.append(("math", text))
+        else:
+            out += [("math", part) if k == "math" else ("text", escape_text(part)) for k, part in _signs(text)]
+    return out
+
+
+_RELATION = r"(?:[=+<>\-]|\\(?:leq|geq|neq|approx|to|times|cdot|pm|rightarrow|rightleftharpoons|in))"
+
+
+def join_formulas(pieces: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Neighbouring spans that form one expression become one span."""
+    out: list[tuple[str, str]] = []
+    for kind, text in pieces:
+        if not text:
             continue
-        for sign_kind, part in _signs(text):
-            out.append("$@" + part + "$" if sign_kind == "math" else escape_text(part))
-    return "".join(out)
+        if kind == "math" and out:
+            gap, k = "", len(out) - 1
+            if out[k][0] == "text" and re.fullmatch(r"\s*[=+<>\-]?\s*", out[k][1]) and k:
+                gap, k = out[k][1], k - 1
+            if out[k][0] == "math" and (gap.strip() or re.search(_RELATION + r"\s*$", out[k][1]) or re.match(r"\s*" + _RELATION, text)):
+                joined = out[k][1] + (gap if gap.strip() else " ") + text
+                del out[k:]
+                out.append(("math", joined))
+                continue
+        if kind == "text" and out and out[-1][0] == "text":
+            out[-1] = ("text", out[-1][1] + text)
+        else:
+            out.append((kind, text))
+    return out
+
+
+# "I > II > III", "A < B = C": short names put in order
+RANKING = re.compile(r"[A-Za-z]{1,4}(?:\s*[<>=≤≥]\s*[A-Za-z]{1,4}){2,}")
+
+
+def convert_prose(s: str, bold: bool = False) -> str:
+    """Prose with markers -> escaped FHM inline text with $@...$ math."""
+    if RANKING.fullmatch(s.strip()):
+        return "$@" + s.strip().replace("≥", r"\geq ").replace("≤", r"\leq ") + "$"
+    return "".join("$@" + v + "$" if k == "math" else v for k, v in convert_pieces(s, bold))
 
 
 def join_measurements(text):
@@ -533,6 +705,15 @@ def _signs(text: str) -> list[tuple[str, str]]:
         return [("text", text)]
     parts = re.split(r"(?<!\S)([+\-−])(?!\S)", text)
     return [("math" if k % 2 else "text", "-" if part == "−" else part) for k, part in enumerate(parts) if part]
+
+
+def _names_in_list(words: list[str], index: int) -> bool:
+    """Whether a letter is one of the names a plural noun introduces: the C in "answers A, B, and C"."""
+    index -= 1
+    while index >= 0 and re.fullmatch(r"\(?[A-Z]\)?,?|and|or|&", words[index]):
+        index -= 1
+    noun = words[index].lower().strip("(") if index >= 0 else ""
+    return noun in LABELLED or noun.endswith("s") and noun[:-1] in LABELLED
 
 
 def prose_pieces(s: str, bold: bool = False) -> list[tuple[str, str]]:
@@ -560,15 +741,34 @@ def prose_pieces(s: str, bold: bool = False) -> list[tuple[str, str]]:
         prev_clean = re.sub(r"[^\w.]", "", prev_word)
         next_clean = re.sub(r"[^\w=]", "", _peel(next_word)[1]) if next_word else ""
         line_start = word_index == 0
+        # "2. Find ...", "(b) Explain ...", "part (c)", "(C) is correct": these point at something; they are not values.
+        referred = re.fullmatch(r"[A-J]\((?:[ivx]{1,4}|\d)\)[.,:;]?", token) and prev_clean.lower() in {"part", "parts"} \
+            or re.fullmatch(r"\([ivx]{1,4}\)[.,:;]?", token) and re.fullmatch(r"[A-J]", prev_clean)
+        if referred:        # "part B(i)", "part C (ii)"
+            items.append(["text", token])
+            word_index += 1
+            continue
+        opens = word_index == 0 or prev_word.endswith((".", "?", "!", ":")) or prev_clean.lower() in LABELLED | {"part", "parts"}
+        if opens and (next_word and word_index == 0 and re.fullmatch(r"\d{1,2}[.)]", token) or re.fullmatch(r"\((?:[A-Za-z]|\d{1,2}|[ivx]{1,4})\)[.,:]?", token)):
+            items.append(["text", token])
+            word_index += 1
+            continue
+        # "B) Profit first ...", "ii. Find ...": what opens a line and is followed by a new sentence names the line.
+        if word_index == 0 and re.fullmatch(r"(?:[A-J]|[a-j]|[ivx]{1,4})(?:[.)]|\.\))", token) and (not next_word or re.match(r"[\W_]*[A-Z\d" + PH + "]", next_word)):
+            items.append(["text", token])
+            word_index += 1
+            continue
         if lead:
             items.append(["text", lead])
+        if re.fullmatch(r"[A-Z]", core) and _names_in_list(words, word_index):
+            prev_clean = "choice"
         for kind, text in _classify(core, prev_clean, next_clean, quoted, bold, line_start, trail):
             items.append([kind, text])
         if trail:
             items.append(["text", trail])
         word_index += 1
     # Explanation labels ("A is correct.") stay text.
-    if re.match(r"^[A-J] is (?:in)?correct\.", s):
+    if re.match(r"^[A-J] is (?:in)?correct\b", s):
         for item in items:
             if item[1] in "ABCDEFGHIJ" and item[0] == "math":
                 item[0] = "text"
@@ -616,7 +816,8 @@ def _merge_math(items):
                 del result[k + 1:]
                 result[k][1] += gap + text
                 continue
-            result.append(["text" if kind == "op" else "math", text])
+            # "Sun → Plant": the arrow alone is still a symbol; "+" or "=" in prose is punctuation.
+            result.append(["text" if kind == "op" and text in "+-−=<>" else "math", text])
             continue
         result.append([kind, text])
     flat = []
@@ -634,7 +835,7 @@ def _whole_formula(s: str, ph: Placeholders) -> str | None:
     """A paragraph that is entirely an equation becomes a single math span."""
     body = s.strip()
     trail = ""
-    while body and body[-1] in ".,;:":
+    while body and body[-1] in ".,;:?":
         trail = body[-1] + trail
         body = body[:-1].rstrip()
     if not body or "://" in body:

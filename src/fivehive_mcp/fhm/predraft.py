@@ -12,7 +12,9 @@ from dataclasses import dataclass, field, replace
 
 from .autofix import autofix_text
 from .inline import SAFE_URL_RE, escape_text
-from .mathconv import SUB_C, SUB_O, SUP_C, SUP_O, UNICODE_MATH, convert_prose, prose_pieces
+from .mathconv import SUB_C, SUB_O, SUP_C, SUP_O, UNICODE_MATH, convert_prose, formula, prose_pieces
+from .recover import ENVIRONMENT, canonical, split_formula, suspicious
+from .syntax import heading_text, recovered
 from .parse import TOPIC_HEADING_RE, escape_line
 from .source_layout import without_editor_controls, PRACTICE_HEADING_RE
 
@@ -38,10 +40,19 @@ RULES = {
     "frq-set": "Free-response questions converted to ::: frq blocks with parts and criteria",
 }
 
-BYLINE_RE = re.compile(r"^(?:written|authored|created|made|compiled)\s+by\s+(.+)$", re.I)
+BYLINE_RE = re.compile(r"^(?:(?:written|authored|created|made|compiled)\s+by|authors?\s*:)\s+(.+)$", re.I)
+# A single name-like word, "mapleleaf" or "user2027", with nothing but a heading after it.
+QUESTION_SPAN_RE = re.compile(r"\bQuestions?\s+(\d+)\s*[-–—]\s*\d+")
+HANDLE_RE = re.compile(r"(?=\S{5,}$)(?:[a-z][\w.-]*|[\w.-]*\d[\w.-]*)")
+COVER_NOTE = "Cover page left off: "
+HANDLE_NOTE = "Opening line taken as the author's name: "
+LOST_TWINS = "Leftover [equation] marks removed: "
+PASTED_TABLE = "Flattened table starts at: "
+IMAGE_CREDIT_RE = re.compile(r"^\(?(?:(?:Image|Photo|Picture|Diagram|Graph) (?:created|made|taken|drawn|from|by)\b|Made (?:using|on|with|in|by)\b|(?:(?:Image|Photo|Picture) )?Credits?(?::| to\b| ?-)|(?:\w+ )?courtesy of\b)", re.I)
+CREDIT_RE = re.compile(r"^(?:peer[- ]?)?(?:edit|review|check|proofread)(?:ed|ers?|or|ors)?\b[^.?!]*(?:\bby\b|:|\blvl\b|\blevel\b)", re.I)
 URL_ONLY_RE = re.compile(r"^https?://\S+$")
 FIGURE_RE = re.compile(r"^(?:figure|fig\.)\s*\d+\s*[.:]", re.I)
-SOURCE_RE = re.compile(r"^(?:image\s+)?source\s*:", re.I)
+SOURCE_RE = re.compile(r"^(?:image\s+)?source(?:\s+(?:img|image))?\s*:", re.I)
 Q_START_RE = re.compile(r"^(?:Question\s+)?(\d+)(?:\.\)|[.):])\s+\S")
 Q_LABEL_RE = re.compile(r"^(?:Question\s+)?\d+(?:\.\)|[.):])\s+(\S)")
 CHOICE_RE = re.compile(r"^\(?([A-J])(?:\.\)|\)|\.|:)\s*(.*)$")
@@ -89,6 +100,11 @@ class Record:
     asset: str | None = None
     image_n: int = 0
     practice_key: bool = False
+    key_choice: str | None = None
+    glyph: str = ""           # how its list counts: decimal, lowerLetter, upperRoman ...
+    order: int = 0            # its number in that list, as Word counts
+    mark: str = ""            # what the list prints before it
+    parsed: dict | None = None      # a finished question, for kind "written"
 
 
 @dataclass
@@ -120,11 +136,15 @@ def _groups(runs: list, counts: dict) -> list:
         if not text:
             continue
         offset = style.get("baselineOffset")
+        if offset and text.strip() in {"+", "-", "−", "=", "→"} and (not groups or groups[-1].text[-1:].isspace()):
+            offset = None       # a raised operator with nothing to sit on is just an operator
         if offset == "SUPERSCRIPT" and text.strip():
             text = text[:len(text)-len(text.lstrip())] + SUP_O + text.strip() + SUP_C + text[len(text.rstrip()):]
         elif offset == "SUBSCRIPT" and text.strip():
             text = text[:len(text)-len(text.lstrip())] + SUB_O + text.strip() + SUB_C + text[len(text.rstrip()):]
         link = (style.get("link") or {}).get("url")
+        if link and re.fullmatch(r"\s*@[A-Za-z]\s*", text):
+            link = None         # Google Docs took "@n" for the mention of a file; it is a formula
         underline = bool(style.get("underline")) and not link
         if not underline and not link and _saturated(style.get("foregroundColor")) and text.strip():
             counts.setdefault("_colored", []).append(text.strip()[:60])
@@ -139,6 +159,8 @@ def _groups(runs: list, counts: dict) -> list:
         original = ''.join(g.text for g in groups)
         cleaned = without_editor_controls(original)
         if cleaned != original:
+            if "Add row" in original:
+                counts["_pasted_table"] = True
             remaining = len(cleaned)
             kept = []
             for g in groups:
@@ -173,13 +195,35 @@ def _wrap(body: str, group: Group) -> str:
     return lead + stripped + trail
 
 
+def _merge_math_runs(groups) -> list:
+    """Formatting that starts or ends inside a formula must not cut the formula."""
+    text = "".join(g.text for g in groups)
+    if len(groups) > 1 and ENVIRONMENT.search(text):
+        return [Group(text)]        # a table typed as a formula is one thing, whatever formatting runs through it
+    if len(groups) < 2 or any(g.link for g in groups) or not suspicious(canonical(text)):
+        return groups
+    out = [replace(groups[0])]
+    for group in groups[1:]:
+        left = out[-1].text
+        # An odd number of delimiters so far means this boundary lies inside math.
+        if len(re.findall(r"\$", left)) % 2 or left.count("{") > left.count("}"):
+            out[-1] = Group(left + group.text)
+        else:
+            out.append(replace(group))
+    return out
+
+
 def inline_fhm(groups, math: bool = True, counts: dict | None = None) -> str:
     out = []
+    if math:
+        groups = _merge_math_runs(groups)
     for index, group in enumerate(groups):
         raw = group.text.replace("\n", " ")
         if group.link and SAFE_URL_RE.fullmatch(group.link):
             label = escape_text(_plain([Group(raw)]))
-            out.append(_wrap(f"[{label}]({group.link})", Group("", group.bold, group.italic, False)))
+            link = _wrap(f"[{label}]({group.link})", Group("", group.bold, group.italic, False))
+            # Links often begin or end with the space that separates them from the sentence.
+            out.append((" " if raw[:1].isspace() else "") + link + (" " if raw[-1:].isspace() else ""))
             continue
         # Formatting runs are not word boundaries. Protect only the portions
         # of a word split across runs; formulas elsewhere in the run still
@@ -201,11 +245,67 @@ def inline_fhm(groups, math: bool = True, counts: dict | None = None) -> str:
     if math:
         from .mathconv import join_measurements
         text=join_measurements(text)
+    # Two spans with nothing between them are one expression split by formatting.
+    text = re.sub(r"\$@([^$]+)\$\$@([^$]+)\$", r"$@\1 \2$", text)
     text = re.sub(r"(?<=\S)  +", " ", text)
     return text.strip()
 
 
 # ---------------------------------------------------------------- records
+
+_DANGLING = re.compile(r"\b(?:a|an|the|of|with|to|and|or|by|for|in|on|as|is|are|from|that|than|into|at)\s*$")
+
+
+def _broken_sentence(first: dict, second: dict) -> bool:
+    """A stray paragraph break: the text stops on a word nothing can end on and resumes in lower case."""
+    if any(n.get("bullet") or (n.get("style") or {}).get("namedStyleType", "NORMAL_TEXT") != "NORMAL_TEXT" for n in (first, second)):
+        return False
+    before, after = ("".join(r.get("content", "") for r in n["runs"]) for n in (first, second))
+    # A long line without a full stop, continued by a lower-case line that has one, is one sentence too.
+    halves = len(before.split()) >= 10 and re.search(r"[a-z]\s*$", before) and re.search(r"\w[.!?]\s*$", after) and len(after.split()) >= 4
+    return bool((_DANGLING.search(before) or halves) and re.match(r"[a-z]{2,}", after))
+
+
+def _rejoin(nodes: list) -> list:
+    """Merge a paragraph with the next one when the break falls inside a formula or a sentence."""
+    out = []
+    for node in nodes:
+        if out and node.get("kind") == out[-1].get("kind") == "paragraph" and out[-1].get("runs") and node.get("runs"):
+            first = "".join(r.get("content", "") for r in out[-1]["runs"]).rstrip("\n")
+            if _broken_sentence(out[-1], node):
+                runs = [dict(r) for r in out[-1]["runs"]]
+                runs[-1]["content"] = runs[-1].get("content", "").rstrip() + " "
+                out[-1] = {**out[-1], "runs": runs + node["runs"]}
+                continue
+            if "$" in first and split_formula(canonical(first), canonical("".join(r.get("content", "") for r in node["runs"]).rstrip("\n"))):
+                runs = [dict(r) for r in out[-1]["runs"]]
+                if "content" in runs[-1]:
+                    runs[-1]["content"] = runs[-1]["content"].rstrip("\n")
+                out[-1] = {**out[-1], "runs": runs + node["runs"]}
+                continue
+        out.append(node)
+    return out
+
+
+def _emphasis_cut(groups: list, damaged: bool) -> bool:
+    """Bold or italics over the opening words of a paragraph that stop in the middle of a word, or, where the
+    document has such cuts, in the middle of a sentence. Nobody emphasises that on purpose."""
+    if len(groups) < 2 or not (groups[0].bold or groups[0].italic) or groups[0].link or len(groups[0].text.split()) < 3:
+        return False
+    end, following = groups[0].text[-1:], groups[1].text[:1]
+    if (groups[1].bold, groups[1].italic) == (groups[0].bold, groups[0].italic):
+        return False
+    return end.isalnum() and following.isalnum() or len(groups[0].text.split()) >= (6 if damaged else 9) and (end.isspace() or following.isspace()) \
+        and not re.search(r"[.:;?!]\s*$", groups[0].text)
+
+
+def _without_cut_emphasis(records: list) -> None:
+    paragraphs = [r for r in records if r.kind == "para"]
+    damaged = any(_emphasis_cut(r.groups, False) for r in paragraphs)
+    for r in paragraphs:
+        if _emphasis_cut(r.groups, damaged):
+            r.groups[0] = replace(r.groups[0], bold=False, italic=False)
+
 
 def _records(snapshot: dict, counts: dict):
     assets_by_node: dict[str, list] = {}
@@ -214,7 +314,8 @@ def _records(snapshot: dict, counts: dict):
     records: list[Record] = []
     image_n = 0
     title = ""
-    for node in snapshot.get("normalized", []):
+    from .arrange import flattened_tables
+    for node in _rejoin(flattened_tables(snapshot.get("normalized", []))):
         if node.get("kind") == "table":
             records.append(Record("table", node))
             continue
@@ -232,6 +333,7 @@ def _records(snapshot: dict, counts: dict):
             else:
                 segment.append(run)
         pieces.append(("runs", segment))
+        pieces = [(kind, part) for kind, value in pieces for part in (_label_apart(value) if kind == "runs" and not node.get("bullet") else [value])]
         for kind, value in pieces:
             if kind == "image":
                 image_n += 1
@@ -239,6 +341,8 @@ def _records(snapshot: dict, counts: dict):
                 continue
             groups = _groups(value, counts)
             plain = _plain(groups)
+            if plain and counts.get("_pasted_table") is True:
+                counts["_pasted_table"] = plain
             if not plain:
                 if len(pieces) == 1:
                     records.append(Record("blank", node))
@@ -250,7 +354,22 @@ def _records(snapshot: dict, counts: dict):
             definition = node.get("listDefinition") or {}
             records.append(Record("heading" if style.startswith("HEADING_") else "para", node, groups, plain, style,
                                   node.get("bullet"), ordered=bool(node.get("bullet")) and not definition.get("glyphSymbol")))
-    return records, title
+    _without_cut_emphasis(records)
+    from .settle import settle
+    return settle(records), title
+
+
+def _label_apart(runs: list[dict]) -> list[list[dict]]:
+    """A bold label and the text under it, typed in one paragraph with a line break between them, as two."""
+    said = [k for k, r in enumerate(runs) if r.get("content", "").strip()]
+    if not said or not (runs[said[0]].get("style") or {}).get("bold"):
+        return [runs]
+    first = runs[said[0]]
+    label, broken, rest = first["content"].lstrip("\x0b\n ").partition("\x0b")
+    if not broken or not 0 < len(label.split()) <= 8 or re.search(r"[.:;,?]\s*$", label) \
+            or not rest.strip() and not any(not (runs[k].get("style") or {}).get("bold") for k in said[1:]):
+        return [runs]
+    return [[{**first, "content": label}], [{**first, "content": rest}] * bool(rest.strip()) + runs[said[0] + 1:]]
 
 
 # ---------------------------------------------------------------- blocks
@@ -264,7 +383,7 @@ def _heading_level(record: Record, seen_plain_h1: bool) -> int:
 
 
 def _is_prose_heading(plain: str) -> bool:
-    return len(plain) > 120 and len(plain.split()) >= 20 and bool(re.search(r"[.!?:]$", plain))
+    return len(plain) > 120 and len(plain.split()) >= 20
 
 
 def _is_math_heading(record: Record) -> bool:
@@ -275,7 +394,8 @@ def _is_math_heading(record: Record) -> bool:
 def _bold_label(record: Record) -> bool:
     text = record.plain
     return (all(g.bold for g in record.groups if g.text.strip()) and len(text) <= 80 and len(text.split()) <= 10
-            and not re.search(r"[.:;,]$", text) and not BYLINE_RE.match(text) and not any(g.link for g in record.groups)
+            and not re.search(r"[.;,]$", text) and (not text.endswith(":") or len(text.split()) <= 5 and not re.match(r"(?:explanation|answer|note|hint|solution|part|question|problem|step|stimulus|directions)s?\b", text, re.I))
+            and not BYLINE_RE.match(text) and not any(g.link for g in record.groups)
             and SUP_O not in "".join(g.text for g in record.groups) and SUB_O not in "".join(g.text for g in record.groups))
 
 
@@ -322,12 +442,19 @@ def _latex_text(text: str) -> str:
 
 def _cell_latex(groups) -> str:
     out = []
+    groups = [replace(g) for g in groups if g.text]
+    if groups:
+        groups[0].text, groups[-1].text = groups[0].text.lstrip(), groups[-1].text.rstrip()
     for group in groups:
         raw = group.text.replace("\n", " ")
         if re.fullmatch(r"\s*[^()]*\(\s*[–=≡−-]\s*\)\s*", raw):
             pieces = [("text", re.sub(f"[{SUP_O}{SUP_C}{SUB_O}{SUB_C}]", "", raw))]
         elif raw.strip() in {"+", "−", "-", "±", "="}:
             pieces = [("math", raw.strip().replace("−", "-").replace("±", r"\pm"))]
+        elif suspicious(raw):
+            pieces = [p for kind, text in recovered(raw) for p in ([(kind, text)] if kind == "math" else prose_pieces(text, bold=group.bold))]
+        elif re.search(r"[\d(∞]", raw) and not re.search(r"[A-Za-z]{2,}", raw):
+            pieces = [("math", formula(raw))]
         else:
             pieces = prose_pieces(raw, bold=group.bold)
         for kind, text in pieces:
@@ -339,25 +466,70 @@ def _cell_latex(groups) -> str:
     return "".join(out).strip()
 
 
+TABLE_ROOM = 66      # characters that fit side by side in the text column, which a formula, unlike text, does not wrap to; each column's borders take two
+_CELL_PIECE = re.compile(r"\\text(?:bf)?\{(?:[^{}\\]|\\.)*\}")
+
+
+def _cell_size(latex: str) -> int:
+    return len(re.sub(r"\\text(?:bf)?|\\[a-zA-Z]+|[{}^_$]", "", latex))
+
+
+def _column_room(rows: list, width: int) -> int:
+    """How long a line of a cell may be so that the whole table fits; 0 when it fits as it is."""
+    natural = [max((_cell_size(p) for row in rows if len(row) > k for p in row[k]), default=0) for k in range(width)]
+    fits = TABLE_ROOM - 2 * width
+    if sum(natural) <= fits:
+        return 0
+    return next((room for room in range(TABLE_ROOM, 11, -1) if sum(min(n, room) for n in natural) <= fits), 12)
+
+
+def _wrapped(latex: str, room: int) -> list[str]:
+    """The words of a long cell on several lines. Formulas stay whole."""
+    if not room or _cell_size(latex) <= room or "\\text" not in latex:
+        return [latex]
+    pieces, at = [], 0
+    for m in _CELL_PIECE.finditer(latex):
+        pieces += [latex[at:m.start()]] if latex[at:m.start()] else []
+        head, body = m[0].split("{", 1)
+        pieces += [f"{head}{{{word}}}" for word in re.findall(r"\s*\S+\s*", body[:-1])] or [m[0]]
+        at = m.end()
+    pieces += [latex[at:]] if latex[at:] else []
+    lines = [""]
+    for n, piece in enumerate(pieces):
+        apart = n and (pieces[n - 1].endswith(" }") or piece.startswith(("\\text{ ", "\\textbf{ ")))
+        if lines[-1] and apart and _cell_size(lines[-1] + piece) > room:
+            lines.append("")
+        lines[-1] += piece
+    joined = lambda line: re.sub(r"(\\text(?:bf)?)\{((?:[^{}\\]|\\.)*)\}(?:\1\{((?:[^{}\\]|\\.)*)\})", r"\1{\2\3}", line)
+    out = []
+    for line in lines:
+        while joined(line) != line:
+            line = joined(line)
+        out.append(line)
+    return out
+
+
 def _array(node: dict, counts: dict) -> str:
     rows = []
     width = max((len(r) for r in node.get("rows", [])), default=0)
-    for row in node.get("rows", []):
+    said = [[[_cell_latex(groups) for groups in _cell_paragraphs(cell, counts)] for cell in row] for row in node.get("rows", [])]
+    room = _column_room(said, width)
+    for row in said:
         cells = []
-        for cell in row:
-            paragraphs = [_cell_latex(groups) for groups in _cell_paragraphs(cell, counts)]
+        for paragraphs in row:
+            paragraphs = [line for p in paragraphs for line in _wrapped(p, room)]
             if len(paragraphs) > 1:
                 cells.append(r"\begin{array}{c}" + r"\\".join(paragraphs) + r"\end{array}")
             else:
                 cells.append(paragraphs[0] if paragraphs else "")
         cells += [""] * (width - len(cells))
         line = " & ".join(cells) + r"\\"
-        if r"\dfrac" in line:
+        if "frac" in line:
             line = r"\rule{0pt}{4.2ex}\rule[-2.1ex]{0pt}{0pt}" + line
         rows.append(line)
     counts["math-table"] = counts.get("math-table", 0) + 1
-    body = "\n\\hline\n".join(rows)
-    return "$@\\begin{array}{|" + "c|" * width + "}\n\\hline\n" + body + "\n\\hline\n\\end{array}$"
+    body = " \\hline ".join(rows)
+    return "$@\\begin{array}{|" + "c|" * width + "} \\hline " + body + " \\hline \\end{array}$"
 
 
 def _matrix(node: dict, counts: dict) -> str | None:
@@ -420,14 +592,22 @@ def _question_ranges(records: list[Record], whole_set: bool = False, notes: list
     also marks an answer; numbered steps with sub-bullets stay prose.
     """
     found = []
+    in_key = False
     i = 0
     while i < len(records):
         rec = records[i]
+        if rec.kind == "heading" or rec.kind == "para" and ANSWERS_HEADER_RE.match(rec.plain.strip()):
+            in_key = bool(ANSWERS_HEADER_RE.match(rec.plain.strip()))
+        if in_key and rec.kind == "para" and CHOICE_VERDICT_RE.match(Q_LABEL_RE.sub(r"\1", rec.plain.strip())):
+            i += 1      # "2. A is incorrect because" inside an answer key explains question 2
+            continue
         if rec.kind == "para" and Q_START_RE.match(rec.plain) and not rec.bullet:
             parsed, j = _scan_question(records, i)
             if parsed and not parsed["answer"] and not whole_set:
                 stem = parsed["stem"][0].plain if parsed["stem"] else rec.plain
-                if (parsed["unlabeled"] or not stem.rstrip().endswith("?")) and not rec.practice_key:
+                # Items the source counts 1, 2, 3 are separate problems, not choices.
+                counted = parsed["unlabeled"] and any("ecimal" in str(((r.node or {}).get("listDefinition") or {}).get("glyphType")) for r in parsed["choices"])
+                if counted or (parsed["unlabeled"] or not stem.rstrip().endswith("?")) and not rec.practice_key:
                     parsed = None
                     if notes is not None:
                         notes.append(f"Kept as a list, not a question (no answer marked): {_excerpt(rec.plain)}. Convert it only if the source means a practice question.")
@@ -437,6 +617,29 @@ def _question_ranges(records: list[Record], whole_set: bool = False, notes: list
                 continue
         i += 1
     return found
+
+
+def _list_start(records: list[Record], i: int, gone: set[int]) -> int:
+    """The number a list begins with. A picture between two items does not end the list, and "Questions 18-20" says where one begins."""
+    top = lambda r: r.kind == "para" and r.bullet and r.ordered and not (r.bullet.get("nestingLevel") or 0)
+    if not top(records[i]):
+        return 1
+    if records[i].order > 1 and any(top(records[k]) and records[k].bullet.get("listId") == records[i].bullet.get("listId") for k in range(i) if k not in gone):
+        return records[i].order         # the same list goes on after a paragraph
+    count, k, pictures = 0, i - 1, False
+    while k >= 0 and k not in gone:
+        r = records[k]
+        if r.kind == "image":
+            pictures = True
+        elif r.kind == "para" and r.bullet and r.ordered:
+            if not pictures and count == 0:
+                return 1
+            count += bool(top(r))
+        elif r.kind != "blank":
+            break
+        k -= 1
+    asked = QUESTION_SPAN_RE.search(records[k].plain) if k >= 0 and records[k].kind == "para" else None
+    return count + (int(asked[1]) if asked else 1)
 
 
 def _next_filled(records: list[Record], j: int) -> Record | None:
@@ -507,7 +710,7 @@ def _scan_question(records: list[Record], i: int):
     if len(choices) < 2 and not visual:
         return None, j
     if answer is None:
-        answer = _answer_from_verdicts(explanation)
+        answer = _answer_from_verdicts(explanation) or ([records[i].key_choice] if records[i].key_choice else None)
     return {"stem": [records[i]] + stem_extra, "topic": topic, "choices": choices, "choice_images": choice_images,
             "unlabeled": unlabeled, "answer": answer or [], "explanation": explanation,
             "number": int(Q_START_RE.match(records[i].plain).group(1))}, j
@@ -639,7 +842,8 @@ def _answer_sections(records: list[Record], questions: list, content_type: str =
                         valid = False; break
                     prefix = label[1] + ' is ' + ('in' if decision[1] else '') + 'correct. '
                     groups = _strip_label(verdict.groups, re.compile(r'^(?:In)?correct\.\s*(\S)', re.I))
-                    if re.sub(r'\s+', ' ', label[2]).strip() != re.sub(r'\s+', ' ', expected).strip():
+                    said = lambda value: re.sub(r'\s+', ' ', value).strip().rstrip(').,;: ')       # a closing mark may be missing in one of them
+                    if said(label[2]) != said(expected):
                         # Explicit question number/letter settle the association,
                         # but conflicting restatements must never be discarded.
                         restatement = _strip_label(option.groups, re.compile(r'^\(?[A-J](?:\.\)|[.):])\s*(\S)'))
@@ -720,7 +924,9 @@ def _answer_sections(records: list[Record], questions: list, content_type: str =
             end += 1
         if not groups:
             continue
-        if duplicate or set(groups)!=set(by_number) or any(n not in by_number or by_number[n]["explanation"] for n in groups):
+        # A key placed between two parts of a set covers the questions above it.
+        waiting = {parsed["number"] for start, _, parsed in questions if start < h and not parsed["explanation"]}
+        if duplicate or set(groups) != waiting or len(by_number) != len(questions):
             if notes is not None:
                 notes.append(f'Answers section at {_excerpt(rec.plain)} did not map cleanly to the questions (duplicate, missing, or already-explained items); left in prose for review.')
             continue
@@ -757,7 +963,7 @@ def _frq_ranges(records: list[Record], taken: set[int]):
     """FRQs start at a Part line with P1: criteria; up to FRQ_INTRO_LIMIT records before it become the setup."""
     found = []
     for i, rec in enumerate(records):
-        if i in taken or rec.kind != "para" or not PART_RE.match(rec.plain):
+        if i in taken or rec.kind not in {"para", "heading"} or not PART_RE.match(rec.plain):
             continue
         start = i
         while start > 0 and records[start - 1].kind in {"para", "image", "blank"} and not BYLINE_RE.match(records[start - 1].plain) and (start - 1) not in taken:
@@ -800,23 +1006,66 @@ def _strip_label(groups, pattern: re.Pattern):
     return out
 
 
+# A sentence whose subject is a choice: "(C) is wrong because", "Choice (B) confuses", "A is incorrect".
+_ABOUT_CHOICE = re.compile(r"(?:(?<=[.!?$)] )|^)(?:(?:Choice|Option|Answer) \(?([A-J])\)?,?|\(([A-J])\)|([A-J])(?= is (?:the )?(?:in)?correct\b)) (?=[a-z])")
+
+
+def _choice_names(text: str, choices: int) -> str:
+    """In an explanation, a choice's letter alone in brackets names that choice."""
+    return re.sub(r"\(\$@([A-J])\$\)", lambda m: f"({m[1]})" if ord(m[1]) - 65 < choices else m[0], text)
+
+
+def _verdict_lines(text: str, choices: int) -> list[str]:
+    """One paragraph per choice when the author ran the rationales together, all labelled alike."""
+    turns = []
+    for m in _ABOUT_CHOICE.finditer(text):
+        letter = m[1] or m[2] or m[3]
+        if ord(letter) - 65 < choices and (not turns or turns[-1][0] != letter):
+            turns.append((letter, m.start(), m.end()))
+    if len({letter for letter, _, _ in turns}) < 2:
+        return [text]
+    # "... as shown by (D), ..." opens D's turn when no sentence starts with D.
+    names = lambda sentence: set(re.findall(r"\(([A-J])\)", sentence))
+    own = {letter for letter, _, _ in turns}
+    for m in re.finditer(r"(?:(?<=[.!?] )|^)[^.!?]+(?:[.!?](?! )[^.!?]*)*", text):
+        named = names(m[0])
+        if len(named) == 1 and not named & own and ord(min(named)) - 65 < choices and m.start() > turns[0][1]:
+            own |= named
+            turns.append((min(named), m.start(), None))
+    turns.sort(key=lambda turn: turn[1])
+    lines = [text[:turns[0][1]].strip()] if text[:turns[0][1]].strip() else []
+    for (letter, begin, start), end in zip(turns, [t[1] for t in turns[1:]] + [len(text)]):
+        lines += ([""] if lines else []) + [text[begin:end].strip() if start is None else f"{letter} {text[start:end].strip()}"]
+    return lines
+
+
 def _question_block(parsed, counts, render, content: list[str] | None = None) -> str:
+    from .settle import statements
+    statements(parsed["stem"], parsed["choices"])
     lines = ["::: question " + ("multi" if len(parsed["answer"]) > 1 else "mcq")]
     lines.append(f"topic: {escape_text(parsed['topic'] or '')}".rstrip())
     if content:
         lines += ["content:", *content, "stem:"]
     stem_first = parsed["stem"][0]
+    lines += [render(rec) for rec in parsed.get("figures", [])]
     groups = _strip_label(stem_first.groups, Q_LABEL_RE)
-    lines.append(escape_line(inline_fhm(groups, counts=counts)))
+    lines.append(render(stem_first) if stem_first.kind in {"image", "table"} else escape_line(inline_fhm(groups, counts=counts)))
     for extra in parsed["stem"][1:]:
         lines.append(render(extra))
     letters = "ABCDEFGHIJ"
+    # A choice set wholly in bold is how authors mark the key; showing it would give the answer away.
+    bold = [k for k, c in enumerate(parsed["choices"]) if c.groups and all(g.bold or not re.search(r"\w", g.text) for g in c.groups)]
+    if len(bold) == 1 and [letters[bold[0]]] == parsed["answer"]:
+        for g in parsed["choices"][bold[0]].groups:
+            g.bold = False
     for index, choice in enumerate(parsed["choices"]):
         groups = choice.groups if parsed.get("unlabeled") else _strip_label(choice.groups, re.compile(r"^\(?[A-J](?:\.\)|\)|\.|:)\s*(\S)"))
         if not parsed.get("unlabeled") and not CHOICE_RE.match(choice.plain).group(2).strip():
             groups = []
         mark = "x" if letters[index] in parsed["answer"] else " "
-        lines.append(f"- [{mark}] {inline_fhm(groups, counts=counts)}".rstrip())
+        # Letters standing in for a figure's labels are names, not variables.
+        shown = letters[index] if parsed.get("unlabeled") and choice.plain == letters[index] else inline_fhm(groups, counts=counts)
+        lines.append(f"- [{mark}] {shown}".rstrip())
         lines += ["  " + render(rec) for rec in parsed.get("choice_images", {}).get(index, [])]
     explanation = [rec for rec in parsed["explanation"]
                    if not (rec.kind == "para" and EXPLANATION_LABEL_RE.fullmatch(rec.plain.strip() + " "))]
@@ -831,12 +1080,17 @@ def _question_block(parsed, counts, render, content: list[str] | None = None) ->
                 groups = _strip_label(groups, Q_LABEL_RE)
             groups = _strip_label(groups, re.compile(EXPLANATION_LABEL_RE.pattern + r"(\S)", re.I))
             verdict=CHOICE_VERDICT_RE.match(''.join(g.text for g in groups))
-            if verdict and not parsed.get('combined_explanation'):
+            source_text=''.join(g.text for g in groups)
+            if verdict and re.match(r'\s+[a-z]',source_text[verdict.end():]):
+                # "Diagram B is correct because ..." continues the sentence.
+                groups=_strip_label(groups,re.compile(r'^(?:Diagram|Choice|Option|Answer)\s+(\(?[A-J])',re.I))
+            elif verdict and not parsed.get('combined_explanation'):
                 groups=_strip_label(groups,re.compile(CHOICE_VERDICT_RE.pattern+r'\.?\s*(\S)',re.I))
+                if not re.search(r'\w',''.join(g.text for g in groups)):groups=[]
                 groups=[Group(verdict.group(1)+' is '+('in' if verdict.group(2) else '')+'correct. ')]+groups
-            if position and lines[-1] != "explanation:" and CHOICE_VERDICT_RE.match(rec.plain.strip()):
+            if position and lines[-1] != "explanation:" and (CHOICE_VERDICT_RE.match(rec.plain.strip()) or re.match(r"\([A-J]\) ", rec.plain)):
                 lines.append("")
-            lines.append(escape_line(inline_fhm(groups, counts=counts)))
+            lines += [escape_line(line) for line in _verdict_lines(_choice_names(inline_fhm(groups, counts=counts), len(parsed["choices"])), len(parsed["choices"]))]
     lines.append(":::")
     counts["practice"] = counts.get("practice", 0) + 1
     return "\n".join(lines)
@@ -844,9 +1098,10 @@ def _question_block(parsed, counts, render, content: list[str] | None = None) ->
 
 def _frq_block(parsed, counts, render, byline_text: str | None) -> str:
     lines = ["::: question frq", "topic: "+parsed.get('topic','')]
-    for rec in parsed["intro"]:
+    for rec in [*parsed.get("figures", []), *parsed["intro"]]:
         lines.append(render(rec))
-    lines.append(_para_line(parsed["part"], counts))
+    if parsed["part"]:
+        lines.append(_para_line(parsed["part"], counts))
     for rec in parsed["prompt"]:
         lines.append(render(rec))
     lines.append("explanation:")
@@ -874,7 +1129,7 @@ def _frq_set_blocks(records: list[Record], render, counts: dict, notes: list) ->
     explicit=frq_sections(records,render,counts,notes)
     if explicit is not None:return explicit
     def is_part(r):
-        return r.kind == "para" and bool(PART_RE.match(r.plain.strip()))
+        return r.kind in {"para", "heading"} and bool(PART_RE.match(r.plain.strip()))
 
     starts = [k for k, r in enumerate(records) if r.kind == "para" and not r.bullet and Q_START_RE.match(r.plain)
               and any(is_part(x) for x in records[k + 1:next((m for m in range(k + 1, len(records))
@@ -926,15 +1181,58 @@ PROMPT_RE = re.compile(r'^(?:Explain|Determine|Find|Identify|Calculate|Convert|E
 
 PROMPT_ANYWHERE_RE = re.compile(r'(?:^|[.?!]\s+)(?:' + PROMPT_RE.pattern.lstrip('^') + r')', re.I)
 
+def _choices_follow(records, i) -> bool:
+    """A plain paragraph, three to six list items, then an explanation: a question, however its text ends."""
+    j = i + 1
+    while j < len(records) and (records[j].kind == 'blank' or records[j].kind == 'para' and records[j].ordered):
+        j += 1
+    items = sum(r.kind == 'para' for r in records[i+1:j])
+    return not records[i].ordered and 3 <= items <= 6 and j < len(records) and bool(EXPLANATION_LABEL_RE.match(records[j].plain + ' '))
+
+
+def _credits_after_images(records: list) -> list:
+    """Some authors credit an image above it, some below. Follow each document's own habit, and put the credit where captions go."""
+    filled = [k for k, r in enumerate(records) if r.kind != 'blank']
+    credit = lambda r: r.kind == 'para' and not r.bullet and bool(IMAGE_CREDIT_RE.match(r.plain))
+    pairs = list(zip(filled, filled[1:]))
+    above = [(a, b) for a, b in pairs if credit(records[a]) and records[b].kind == 'image']
+    below = [(a, b) for a, b in pairs if records[a].kind == 'image' and credit(records[b])]
+    if len(above) > len(below):
+        records = list(records)
+        for a, b in above:
+            records[a], records[b] = records[b], records[a]
+    # "Figure 7: an ellipse" says which picture it means, on whichever side it stands.
+    filled = [k for k, r in enumerate(records) if r.kind != 'blank']
+    figure = lambda k: k is not None and records[k].kind == 'para' and bool(FIGURE_RE.match(records[k].plain))
+    for before, a, b, after in zip([None, *filled], filled, filled[1:], [*filled[2:], None]):
+        if figure(a) and records[b].kind == 'image' and not (before is not None and records[before].kind == 'image') and not (figure(after) or after is not None and credit(records[after])):
+            records = list(records)
+            records[a], records[b] = records[b], replace(records[a], bullet=None, ordered=False)
+    # A "Source: ..." line above a picture that has none below it can only be that picture's.
+    named = lambda k: credit(records[k]) or records[k].kind == 'para' and bool(SOURCE_RE.match(records[k].plain))
+    filled = [k for k, r in enumerate(records) if r.kind != 'blank']
+    for before, a, b, after in zip([None, *filled], filled, filled[1:], [*filled[2:], None]):
+        if records[b].kind == 'image' and named(a) and SOURCE_RE.match(records[a].plain) and (before is None or records[before].kind != 'image') and (after is None or not named(after)):
+            records = list(records)
+            records[a], records[b] = records[b], records[a]
+    return records
+
+
 def _prepare_practice(records, notes):
     """Recover ordered choices in explicit practice sections, with a source key."""
-    active=False; number=0; i=0
+    active=False; number=0; i=0; free=0; after_question=False
+    def setup_line(x):
+        """A line that prepares the next question and asks nothing itself."""
+        text=Q_LABEL_RE.sub(r'\1',x.plain).strip()
+        return x.kind=='image' or x.kind=='para' and x.ordered and not text.endswith('?') and (
+            re.match(r'(?:Consider|Suppose|Let)\b',text) or not PROMPT_ANYWHERE_RE.search(text))
     while i<len(records):
         r=records[i]
+        if records[i].kind=='heading':free=i+1;after_question=False
         if PRACTICE_RE.match(r.plain.strip()):active=True;i+=1;continue
         elif ANSWERS_HEADER_RE.match(r.plain.strip()):active=False
         plain=Q_LABEL_RE.sub(r'\1',r.plain).strip()
-        if not active or r.kind!='para' or not (plain.endswith(('?',':')) or PROMPT_ANYWHERE_RE.search(plain)):
+        if not active or r.kind!='para' or not (plain.endswith(('?',':')) or PROMPT_ANYWHERE_RE.search(plain) or _choices_follow(records,i)):
             i+=1;continue
         choices=[]; j=i+1; extra=[]
         while j<len(records) and (records[j].kind in {'blank','image','table'} or (records[j].kind=='para' and records[j].ordered)):
@@ -951,11 +1249,28 @@ def _prepare_practice(records, notes):
                 choices.append(records[j])
             j+=1
         if not (2 <= len(choices) <= 10):i+=1;continue
-        if not any(ANSWER_RE.match(x.plain) or CHOICE_VERDICT_RE.match(x.plain) or ANSWERS_HEADER_RE.match(x.plain) for x in records[j:]):
+        if QUESTION_SPAN_RE.search(plain):i=j;continue     # "For Questions 18-20, name ...": what follows are those questions
+        supplied=any(ANSWER_RE.match(x.plain) or CHOICE_VERDICT_RE.match(x.plain) or ANSWERS_HEADER_RE.match(x.plain) for x in records[j:])
+        emphasized=[k for k,c in enumerate(choices) if c.groups and all(g.bold or not g.text.strip() for g in c.groups)]
+        if not supplied and not plain.endswith('?') and not EXPLANATION_LABEL_RE.match((_next_filled(records,j) or r).plain+' '):
             notes.append('Looks like practice with numbered choices but no supplied answer key: '+_excerpt(plain));i=j;continue
+        if not supplied and len(emphasized)==1:
+            # Authors often mark the key by making that one choice bold.
+            r.key_choice=chr(65+emphasized[0])
+            notes.append(f'Answer {r.key_choice} was marked in bold in the source: '+_excerpt(plain))
+            for g in choices[emphasized[0]].groups:g.bold=False
         number+=1
         for x in extra:
             x.bullet=None;x.ordered=False
+        setup=[x for x in records[free:i] if x.kind!='blank']
+        # Text or a table between two questions introduces the second one.
+        between=number>1 and len(setup)<=4 and all(x.kind in {'para','table','image'} and not x.plain.rstrip().endswith('?')
+            and not _starts_explanation(x) and not EXPLANATION_LABEL_RE.match(x.plain+' ') for x in setup) and after_question
+        if setup and setup[0].kind=='para' and (between or r.ordered and all(setup_line(x) for x in setup)):
+            for x in [*setup,r]:x.bullet=None;x.ordered=False
+            setup[0].key_choice=r.key_choice
+            r=setup[0];plain=Q_LABEL_RE.sub(r'\1',r.plain).strip()
+        free=j;after_question=True
         r.groups=[Group(f'{number}. ')]+_strip_label(r.groups,Q_LABEL_RE)
         r.plain=f'{number}. '+plain;r.bullet=None;r.ordered=False;r.practice_key=True
         for k,choice in enumerate(choices):
@@ -1005,7 +1320,10 @@ def _unanswered_practice(records, taken, notes):
                 if nxt.kind=='heading' or ANSWERS_HEADER_RE.match(nxt.plain.strip()):break
                 if nxt.kind=='para' and not re.match(r'^Part\s*\(?[A-Z]\)?\s*:',nxt.plain,re.I) and (nxt.ordered or Q_START_RE.match(nxt.plain)):break
                 j+=1
-            if not frq_mode and j<len(records) and records[j].kind=='para' and (CHOICE_RE.match(records[j].plain) or (records[j].ordered and not re.match(r'^Part\b',records[j].plain,re.I))):
+            run=j
+            while run<len(records) and (records[run].kind=='blank' or records[run].ordered):run+=1
+            several=sum(x.kind!='blank' for x in records[j:run])>1
+            if not frq_mode and j<len(records) and records[j].kind=='para' and (CHOICE_RE.match(records[j].plain) or (records[j].ordered and several and not re.match(r'^Part\b',records[j].plain,re.I))):
                 # A run of numbered parts belongs to a written question, not choices.
                 if not any(re.match(r'^Part\b',x.plain,re.I) for x in records[i+1:j]) and not PROMPT_RE.match(records[j].plain) and not records[j].plain.endswith('?'):i+=1;continue
             prompt=Record(**{**r.__dict__,'groups':_strip_label(r.groups,Q_LABEL_RE),'plain':plain,'bullet':None})
@@ -1014,6 +1332,24 @@ def _unanswered_practice(records, taken, notes):
             i=j
         else:i+=1
     return found
+
+
+def _listed_solutions(records, header, count):
+    """Solutions written as `count` top-level list items, each followed by its working."""
+    starts=[]
+    end=header+1
+    while end<len(records) and records[end].kind!='heading':
+        r=records[end]
+        if r.kind=='para' and r.ordered and not (r.bullet or {}).get('nestingLevel'):starts.append(end)
+        end+=1
+    first=_next_filled(records,header+1)
+    if len(starts)!=count or first is not records[starts[0]]:return {},[]
+    bounds=starts+[end];groups={}
+    for n,(a,b) in enumerate(zip(bounds,bounds[1:]),1):
+        for r in records[a:b]:
+            if r.ordered and r is records[a]:r.bullet=None;r.ordered=False
+        groups[n]=[r for r in records[a:b] if r.kind!='blank']
+    return groups,list(range(header+1,end))
 
 
 def _solution_groups(records, header):
@@ -1039,6 +1375,7 @@ def _attach_frq_solutions(records, frqs, consumed, notes):
         eligible=[f for f in frqs if f[0]<h and not f[2]['points'] and f[2].get('empty_solution',True)]
         if not eligible:continue
         numbered,indexes=_solution_groups(records,h)
+        if not numbered:numbered,indexes=_listed_solutions(records,h,len(eligible))
         groups=[numbered[n] for n in sorted(numbered)]
         if len(groups)!=len(eligible) or set(numbered)!=set(range(1,len(eligible)+1)) or any(not g for g in groups):
             notes.append('The written practice solution groups do not map one-to-one to the prompts; kept them in the source text for review.')
@@ -1053,23 +1390,154 @@ def _attach_frq_solutions(records, frqs, consumed, notes):
         first=min(indexes,default=h+1)
         if all(r.kind=='blank' for r in records[h+1:first]):consumed.add(h)
 
-def build_predraft(snapshot: dict, content_type: str = "article", title: str | None = None) -> Predraft:
+_POINTS_UP = re.compile(r"\b(?:figure|diagram|graph|image|picture|table|chart|circle|triangle)s? (?:shown |pictured )?above\b|\babove (?:figure|diagram|graph|image|picture|table|chart)", re.I)
+
+
+def _with_their_figures(records: list[Record], spans: list, taken: set[int]) -> None:
+    """A question about "the figure above" shows that figure inside its card."""
+    for start, _, parsed in spans:
+        own = parsed.get("stem") or [*parsed.get("intro", []), *([parsed["part"]] if parsed.get("part") else []), *parsed.get("prompt", [])]
+        if not any(_POINTS_UP.search(r.plain) for r in own) or any(r.kind in {"image", "table"} for r in own) or parsed.get("shared_stimulus"):
+            continue
+        above, k = [], start - 1
+        while k >= 0 and k not in taken and (records[k].kind in {"blank", "image", "table"} or records[k].kind == "para" and not above and IMAGE_CREDIT_RE.match(records[k].plain)):
+            if records[k].kind != "blank":
+                above.insert(0, k)
+            if records[k].kind in {"image", "table"}:
+                break
+            k -= 1
+        if not any(records[k].kind in {"image", "table"} for k in above):
+            continue
+        parsed["figures"] = [replace(records[k], bullet=None, ordered=False) for k in above]
+        for k in above:
+            records[k] = Record("blank", records[k].node)
+
+
+def _consistent(text: str, title: str) -> str:
+    """Choices only the whole document can settle."""
+    # The main sections use the top heading level, whatever level the author happened to start from.
+    levels = [len(m) for m in re.findall(r"^(#{1,3}) ", text, re.M)]
+    if levels and min(levels) > 1:
+        text = re.sub(r"^#{%d}(#*) " % min(levels), r"#\1 ", text, flags=re.M)
+    # "related to 3.1" names the topic when the document speaks of Topic 3.1.
+    for number in set(re.findall(r"\b(?:Topic|Unit|Section|Lesson)s?\s+(\d+\.\d+)\b", text, re.I)):
+        text = text.replace(f"$@{number}$", number)
+    text = re.sub(r"(?<=\$)[ \t]+,(?=[^\s,])", ", ", text)
+    return without_repeated_title(text, title)
+
+
+def without_repeated_title(text: str, title: str) -> str:
+    """The page shows the title itself, so an opening line that only repeats it is dropped."""
+    said = lambda value: re.sub(r"\W+", "", re.sub(r"^\W*(?:Topic\s+)?\d+\.\d+", "", value)).casefold()
+    opening = re.search(r"\A(---\n.*?\n---\n\s*)([^\n]+)\n+", text, re.S)
+    if opening and not opening[2].startswith((":::", "[", "|", "-", "```")) and said(title) and said(opening[2]) == said(title):
+        return opening[1] + text[opening.end():]
+    return text
+
+
+def _without_opening(records: list[Record], named: list[str]) -> list[Record]:
+    """The page shows its title itself, so the opening lines that gave it go."""
+    gone = [next((r for r in records[:8] if r.kind in {"para", "heading"} and r.plain == text), None) for text in named]
+    return [r for r in records if not any(r is g for g in gone)]
+
+
+def _names_the_page(first: Record, filled: list[Record]) -> bool:
+    """Whether the opening line is the article's title: short, set apart, and not the name of a section."""
+    words = first.plain.split()
+    apart = first.kind == "heading" or first.kind == "para" and all(g.bold or g.link or g.italic for g in first.groups if g.text.strip())
+    apart = apart or first is filled[0] and filled[1:] and filled[1].kind == "heading"
+    return apart and 1 < len(words) <= 14 and not re.search(r"[?!:;,]$", first.plain) and not SHARED_PROMPT_RE.match(first.plain) \
+        and not re.match(r"(?:introduction|overview|practice|summary|part|section|question)\b", first.plain, re.I) and len(filled) > 3
+
+
+def _unnumbered(title: str) -> str:
+    """A title without its topic number, unless the number is what it says: "3.13 and 3.14"."""
+    rest = re.sub(r"^\s*(?:Topic\s*:?\s*)?\d+\.\d+\s*[-–—:.]*\s*", "", title).strip()
+    return title.strip() if re.match(r"(?:and|&|,|to)\s*\d", rest) else rest
+
+
+def layout_lines(snapshot: dict, content_type: str) -> list:
+    """The numbered lines a layout reply refers to (see arrange.py)."""
+    from .arrange import lines
+    counts: dict[str, int] = {}
+    return lines(_records(snapshot, counts)[0], counts, content_type)
+
+
+def build_predraft(snapshot: dict, content_type: str = "article", title: str | None = None, layout=None) -> Predraft:
+    """layout is an arrange.Layout that already passed arrange.check; without one, styles and labels decide the structure."""
     counts: dict[str, int] = {}
     records, doc_title = _records(snapshot, counts)
-    title = title or doc_title or snapshot.get("title") or (snapshot.get("tabs") or [{}])[0].get("title", "")
-    authors: list[str] = []
-    blocks: list[str] = []
-    notes: list[str] = []
-    # Inventory is source-derived, not conditional on what rendering happened
-    # to consume. Missing conversion output must remain visible to validation.
+    handle, named = None, []
+    # An answer key that came as a document of its own follows the questions; it is matched by number.
+    given = [r for r in records if r.node and str(r.node.get("nodeId", "")).startswith("key-")] if snapshot.get("answerKey") else []
     images = [{"n":r.image_n,"assetId":r.asset,"nodeId":r.node.get('nodeId')}
               for r in records if r.kind=='image']
+    builder = None
+    if layout:
+        from .arrange import Builder, lines
+        builder = Builder(lines(records, counts, content_type), layout, counts)
+        title = layout.title or title
+    lead = next((r for r in records if r.kind != "blank"), None)
+    if not title and doc_title and content_type == "article" and re.fullmatch(r"AP( [A-Z]\w*)+", doc_title.strip()) and lead and lead.kind in {"heading", "para"} \
+            and TOPIC_HEADING_RE.match(lead.plain) and len(lead.plain.split()) <= 14:
+        doc_title, named = _unnumbered(lead.plain), [lead.plain]        # "AP Biology" names the course, the line below it the page
+    if not (title or doc_title) and str(snapshot.get("documentId", "")).startswith("docx:"):
+        # A file name is not a title; the numbered topic heading that opens the document is.
+        filled = [r for r in records if r.kind != "blank"]
+        first = next((r for r in filled if not (r.kind in {"heading", "para"} and (BYLINE_RE.match(r.plain) or HANDLE_RE.fullmatch(r.plain.strip())))), None)
+        if first and first.kind == "heading" and TOPIC_HEADING_RE.match(first.plain):
+            title = _unnumbered(first.plain) or None
+        elif first and first.kind == "heading" and content_type != "article" and not Q_START_RE.match(first.plain) \
+                and not re.match(r"(?:Questions?\b|Part\b|Section\b|Directions\b)", first.plain, re.I):
+            title = first.plain.strip()     # a set opens with its own name
+            records.remove(first)
+        elif first and content_type == "article" and _names_the_page(first, filled):
+            below = next((r for r in filled[filled.index(first) + 1:][:1] if r.kind in {"heading", "para"} and len(r.plain.split()) <= 14 and TOPIC_HEADING_RE.match(r.plain)), None)
+            title = _unnumbered((below or first).plain).rstrip(". ")
+            named = [first.plain] + ([below.plain] if below else [])
+    if given:
+        records = [r for r in records if not any(r is g for g in given)]
+    ahead = [r for r in records if r.kind != "blank"][:2]
+    for r in ahead:
+        if r.kind == "heading" and BYLINE_RE.match(r.plain):
+            r.kind = "para"
+    if content_type == "article" and not (layout and layout.authors) and len(ahead) == 2 and ahead[1].kind == "heading" and HANDLE_RE.fullmatch(ahead[0].plain.strip()):
+        handle = ahead[0]
+    if content_type == "article" and (title or doc_title):
+        # Among the opening lines, the course's name and the title itself are shown by the page already.
+        same = lambda a, b: re.sub(r"\W", "", a).lower() == re.sub(r"\W", "", b).lower()
+        named += [r.plain for r in [r for r in records if r.kind != "blank"][:3] if r.kind in {"heading", "para"}
+                  and (same(_unnumbered(r.plain), title or doc_title) or re.fullmatch(r"AP( [A-Z]\w*)+", r.plain.strip()))]
+    title = title or doc_title or snapshot.get("title") or (snapshot.get("tabs") or [{}])[0].get("title", "")
+    authors: list[str] = _authors("written by " + layout.authors) if layout and layout.authors else [handle.plain.strip()] if handle else []
+    blocks: list[str] = []
+    notes: list[str] = [HANDLE_NOTE + authors[0]] if handle else []
+    # Inventory is source-derived, not conditional on what rendering happened
+    # to consume. Missing conversion output must remain visible to validation.
     assets = {a.get("assetId"): a for a in snapshot.get("assets", [])}
     for item in images:
         item['description'] = assets.get(item['assetId'],{}).get('description','')
     topic_sources = [title] + [r.plain for r in records if (r.kind == "heading" or TOPIC_HEADING_RE.match(r.plain)) and not re.match(r"^(?:Previously|Refresher|Review|See)\b", r.plain.strip(), re.I)]
     supplied_topics = list(dict.fromkeys(re.findall(r'\bTopic\s+(\d+\.\d+)\b', ' '.join(topic_sources), re.I) + [m.group(1) for s in topic_sources for m in [re.match(r"^\s*(\d+\.\d+)\s*[-–—:]", s.strip())] if m]))
-    if content_type == 'article':
+    arranged = []
+    if builder:
+        builder.hide(named + ([handle.plain] if handle else []))
+        records, arranged, _ = builder.article() if content_type == 'article' else ([], [], set())
+        placed = [(records[a], b - a, q) for a, b, q in arranged]
+        records = _credits_after_images(records)
+        from .pairing import join
+        at = lambda rec: next(k for k, r in enumerate(records) if r is rec)
+        records, solved = join(records, {at(rec) for rec, _, _ in placed})
+        if solved:
+            counts["answer-section"] = counts.get("answer-section", 0) + solved
+        arranged = [(at(rec), at(rec) + size, q) for rec, size, q in placed] + [(k, k + 1, r.parsed) for k, r in enumerate(records) if r.kind == "written"]
+    elif content_type == 'article':
+        records = _without_opening([r for r in records if r is not handle], named)
+        records = _credits_after_images(records)
+        from .pairing import join
+        records, solved = join(records)
+        if solved:
+            counts["answer-section"] = counts.get("answer-section", 0) + solved
         _prepare_practice(records,notes)
         levels=[int(r.style[-1]) for r in records if r.kind=='heading' and not TOPIC_HEADING_RE.match(r.plain)]
         if levels and min(levels)>1:
@@ -1077,27 +1545,34 @@ def build_predraft(snapshot: dict, content_type: str = "article", title: str | N
             for r in records:
                 if r.kind=='heading' and not TOPIC_HEADING_RE.match(r.plain):r.style='HEADING_'+str(int(r.style[-1])-shift)
 
-    questions = _question_ranges(records, whole_set=content_type == "mcq-set", notes=notes)
+    written = [x for x in arranged if x[2].get("written")]
+    arranged = [x for x in arranged if not x[2].get("written")]
+    questions = arranged if builder else _question_ranges(records, whole_set=content_type == "mcq-set", notes=notes)
     taken = {k for start, end, _ in questions for k in range(start, end)}
-    frqs = _frq_ranges(records, taken)
-    if content_type=='article':
-        frqs += _unanswered_practice(records,taken|{k for a,b,_ in frqs for k in range(a,b)},notes)
+    frqs = written if builder else _frq_ranges(records, taken) + [(k, k + 1, r.parsed) for k, r in enumerate(records) if r.kind == "written"]
+    taken |= {k for a, b, _ in frqs for k in range(a, b)}
+    _with_their_figures(records, [*questions, *frqs], taken)
+    if content_type=='article' and not builder:
+        frqs += _unanswered_practice(records,taken,notes)
         frqs.sort(key=lambda x:x[0])
     for _, _, frq in frqs:
         if frq["capped"]:
             notes.append(f"FRQ at {_excerpt(frq['part'].plain)} has more than {FRQ_INTRO_LIMIT} paragraphs before it; they were left as prose. Move its setup into the question if needed.")
-        elif frq["intro"]:
+        elif frq["intro"] and frq["part"]:
             notes.append(f"FRQ at {_excerpt(frq['part'].plain)} took {len(frq['intro'])} item(s) before it as its setup, starting {_excerpt(frq['intro'][0].plain or '[image]')}. Move any article prose back out.")
     starts = {start: ("mcq", end, parsed) for start, end, parsed in questions}
     starts.update({start: ("frq", end, parsed) for start, end, parsed in frqs})
-    consumed, attached = _answer_sections(records, questions, content_type, notes)
+    consumed, attached = (set(), 0) if builder else _answer_sections(records, questions, content_type, notes)
     if content_type=='article':_attach_frq_solutions(records,frqs,consumed,notes)
     for _,_,parsed in [*questions,*frqs]:
         if not parsed.get('topic') and supplied_topics:parsed['topic']=', '.join(supplied_topics)
+    if given:
+        from .arrange import attach_key, lines
+        attached += attach_key(lines(given, counts, "mcq-set"), [q for _, _, q in questions], counts, notes)
     if attached:
         counts["answer-section"] = attached
     mcq_set, frq_set = content_type == "mcq-set", content_type == "frq-set"
-    if content_type in {"article","mcq-set"} and questions:
+    if content_type in {"article","mcq-set"} and questions and not builder:
         by_num = {q["number"]: (s, q) for s, _, q in questions}
         for idx, rec in enumerate(records):
             if idx in consumed or idx in starts or rec.kind != "para":
@@ -1124,6 +1599,8 @@ def build_predraft(snapshot: dict, content_type: str = "article", title: str | N
 
     def drop_for_set(rec: Record) -> bool:
         text = rec.plain.strip()
+        if content_type == "frq-set" and PART_RE.match(text):
+            return False        # a part label, however it is styled
         if SET_KEEP_RE.match(text):
             if rec.kind == "heading":
                 rec.kind = "para"
@@ -1131,13 +1608,15 @@ def build_predraft(snapshot: dict, content_type: str = "article", title: str | N
                 rec.bullet = None
                 notes.append(f"Kept heading as bold text (sets cannot show headings): {_excerpt(text)}")
             return False
-        if rec.kind in {"para", "heading"} and BYLINE_RE.match(text):
+        if rec.kind == "para" and CREDIT_RE.match(text) and len(text) < 160:
+            notes.append(f"Removed editorial credit line: {text}")
+        elif rec.kind in {"para", "heading"} and BYLINE_RE.match(text):
             for name in _authors(text):
                 if name not in authors:
                     authors.append(name)
             notes.append(f"Removed byline (names are in authors): {text}")
         elif rec.kind == "heading":
-            if SET_LAYOUT_HEADING_RE.match(text):
+            if SET_LAYOUT_HEADING_RE.match(text) or _section_label(replace(rec, kind="para", bullet=None)):
                 notes.append(f"Removed heading or section label: {text}")
             else:
                 rec.kind = "para"
@@ -1166,14 +1645,24 @@ def build_predraft(snapshot: dict, content_type: str = "article", title: str | N
             return None, index
         rec = records[j]
         text = rec.plain
-        if URL_ONLY_RE.match(text):
-            url = re.sub(r"\s+", "", text)
+        from .settle import ONLY_LINK, caption as credited
+        if ONLY_LINK.match(text) and not URL_ONLY_RE.match(SOURCE_RE.sub("", text).strip()):
+            counts["caption-url"] = counts.get("caption-url", 0) + 1
+            return (escape_text(text) if mcq_set else credited(text, inline_fhm(rec.groups, counts=counts))), j
+        address = SOURCE_RE.sub("", text).strip()
+        if URL_ONLY_RE.match(address):
+            # An underscore in a pasted address can come through as a subscript.
+            url = re.sub(f"{SUB_O}([^{SUB_C}]*){SUB_C}", r"_\1", SOURCE_RE.sub("", "".join(g.text for g in rec.groups)))
+            url = re.sub(f"\\s+|[{SUP_O}{SUP_C}]", "", url).replace("(", "%28").replace(")", "%29")
             if SAFE_URL_RE.fullmatch(url):
                 counts["caption-url"] = counts.get("caption-url", 0) + 1
-                return f"[Image Source]({url})", j
-        if FIGURE_RE.match(text) or SOURCE_RE.match(text) or re.match(r'^(?:Image created by|Made (?:using|on)|Credit:)',text,re.I):
+                return (f"Image Source: {url}" if mcq_set else f"[Image Source]({url})"), j         # a test cannot show links
+        # "–Adapted from Campbell Biology, 2021", "Created by hub34" directly under a picture
+        attribution = j == index + 1 and len(text.split()) <= 10 and (re.match(r"[-–—]\s*[A-Z]", text) or re.match(r"(?:adapted|taken|drawn|created|made)\s+(?:from|by)\b", text, re.I))
+        linked = j == index + 1 and all(g.link or not re.search(r"\w", g.text) for g in rec.groups)       # nothing but the link to where it is from
+        if attribution or linked or FIGURE_RE.match(text) or SOURCE_RE.match(text) or IMAGE_CREDIT_RE.match(text):
             counts["caption-figure"] = counts.get("caption-figure", 0) + 1
-            return inline_fhm(rec.groups, counts=counts), j
+            return (inline_fhm(rec.groups, counts=counts) if mcq_set else credited(text, inline_fhm(rec.groups, counts=counts))), j
         return None, index
 
     def image_line(rec: Record) -> str:
@@ -1186,16 +1675,22 @@ def build_predraft(snapshot: dict, content_type: str = "article", title: str | N
             return image_line(rec)
         if rec.kind == "table":
             if content_type in {'mcq-set','frq-set'}:return _native_table(rec.node,counts,rich=True)
-            return _array(rec.node, counts) if _table_has_math(rec.node, counts) else _native_table(rec.node, counts)
+            if _table_has_math(rec.node, counts):
+                table = _array(rec.node, counts)
+                # Card fields are read line by line, so a table in one must be a single line.
+                return " ".join(table.split("\n")) if table.startswith("$@") else table
+            return _native_table(rec.node, counts)
         if rec.kind == 'para' and PART_LABEL_RE.match(rec.plain):
             return _para_line(rec, counts)
         if rec.bullet:
-            return ("1. " if rec.ordered else "- ") + inline_fhm(rec.groups, counts=counts)
+            return ((rec.mark or "1.") + " " if rec.ordered else "- ") + inline_fhm(rec.groups, counts=counts)
         return _para_line(rec, counts)
 
     seen_plain_h1 = False
     i = 0
-    if frq_set:
+    if builder and content_type != "article":
+        blocks.extend((builder.frq_blocks if frq_set else builder.mcq_blocks)(render_record))
+    elif frq_set:
         kept = []
         for k, rec in enumerate(records):
             if rec.kind == "blank" or k in consumed or drop_for_set(rec):
@@ -1243,6 +1738,9 @@ def build_predraft(snapshot: dict, content_type: str = "article", title: str | N
             i += 1
             continue
         if mcq_set and rec.kind == "para" and DIRECTIONS_RE.match(rec.plain):
+            if pending and not any("::: question" in b for b in blocks):
+                notes.append(COVER_NOTE + _excerpt(re.sub(r"[*_]", "", " / ".join(p.split("\n")[0] for p in pending)), 160))
+                pending.clear()         # a cover page stands before the directions of a test
             blocks.append(directions_block(rec))
             i += 1
             continue
@@ -1268,29 +1766,33 @@ def build_predraft(snapshot: dict, content_type: str = "article", title: str | N
             i += 1
             continue
         if rec.kind == "heading":
-            if TOPIC_HEADING_RE.match(rec.plain):
+            if TOPIC_HEADING_RE.match(rec.plain) and not builder:
                 counts["topic-heading"] = counts.get("topic-heading", 0) + 1
                 notes.append(f"Removed topic-number heading: {rec.plain.strip()}")
                 i += 1
                 continue
-            if _is_prose_heading(rec.plain):
+            if not builder and _is_prose_heading(rec.plain):
                 counts["heading-prose"] = counts.get("heading-prose", 0) + 1
                 blocks.append(_para_line(rec, counts))
-            elif _is_math_heading(rec):
+            elif not builder and _is_math_heading(rec):
                 counts["heading-math"] = counts.get("heading-math", 0) + 1
                 plain_groups = [Group(g.text, False, g.italic, False, g.link) for g in rec.groups]
                 blocks.append(escape_line(inline_fhm(plain_groups, counts=counts)))
             else:
-                level = _heading_level(rec, seen_plain_h1)
+                level = int(rec.style[-1]) if builder else _heading_level(rec, seen_plain_h1)
                 if level != min(3, int(rec.style.split("_")[-1] or 1)):
                     counts["subheading"] = counts.get("subheading", 0) + 1
                 if level == 1 and not all(g.bold for g in rec.groups if g.text.strip()):
                     seen_plain_h1 = True
-                text = escape_text(_plain(rec.groups))
+                text = heading_text(escape_text(_plain(rec.groups).rstrip(": ")))
                 blocks.append("#" * level + " " + text)
             i += 1
             continue
         # paragraph or list item
+        if CREDIT_RE.match(rec.plain) and len(rec.plain) < 160 and not rec.bullet:
+            notes.append(f"Removed editorial credit line: {rec.plain}")
+            i += 1
+            continue
         if BYLINE_RE.match(rec.plain):
             names = _authors(rec.plain)
             for name in names:
@@ -1311,24 +1813,47 @@ def build_predraft(snapshot: dict, content_type: str = "article", title: str | N
                 counts["list-merge"] = counts.get("list-merge", 0) + 1
             ordered = items[0].ordered
             lines = []
-            number = 1
+            number = _list_start(records, i, consumed) if ordered and content_type == "article" else 1
+            first_number = number
+            depths: list[int] = []
             for item in items:
-                level = (item.bullet or {}).get("nestingLevel", 0) or 0
+                # A list cut out of a deeper one starts at the left, and no item skips a level.
+                own = (item.bullet or {}).get("nestingLevel", 0) or 0
+                while len(depths) > 1 and depths[-1] > own or depths and depths[-1] > own:
+                    depths.pop()
+                if not depths or depths[-1] < own:
+                    depths.append(own)
+                level = len(depths) - 1
                 marker = f"{number}." if ordered and level == 0 else ("1." if ordered else "-")
                 if level == 0:
                     number += 1
                 lines.append("   " * level + marker + " " + inline_fhm(item.groups, counts=counts))
-            emit("\n".join(lines))
+            if ordered and content_type == "article" and first_number > 1:
+                # The website starts inner lists at the outer list's number, so what is nested becomes a list of its own.
+                parts: list[list[str]] = []
+                for line in lines:
+                    inner = line.startswith("   ")
+                    if not parts or inner != inside:
+                        parts.append([])
+                    inside = inner
+                    parts[-1].append(line[3:] if inner else line)
+                for part in parts:
+                    emit("\n".join(part))
+            else:
+                emit("\n".join(lines))
             i = j
             continue
-        if _bold_label(rec) and not mcq_set:
+        if _bold_label(rec) and not mcq_set and not builder:
             counts["subheading"] = counts.get("subheading", 0) + 1
-            emit("## " + escape_text(rec.plain))
+            emit("## " + escape_text(rec.plain.rstrip(": ")))
             i += 1
             continue
         emit(_para_line(rec, counts))
         i += 1
 
+    pasted = counts.pop("_pasted_table", None)
+    if isinstance(pasted, str):
+        notes.append(PASTED_TABLE + _excerpt(pasted, 40))
     colored = counts.pop("_colored", [])
     if colored:
         shown = ", ".join(f'"{t}"' for t in dict.fromkeys(colored).keys())
@@ -1343,8 +1868,28 @@ def build_predraft(snapshot: dict, content_type: str = "article", title: str | N
     if mcq_set or frq_set:
         front.append("time:")
     front.append("---")
+    if content_type == "article":
+        # Sections with no main section above them are main sections.
+        heads = [(k, re.match(r"#+(?= )", b)) for k, b in enumerate(blocks)]
+        heads = [(k, len(m[0])) for k, m in heads if m]
+        ahead = heads[:next((n for n, (_, level) in enumerate(heads) if level == 1), len(heads))]
+        above = min((level for _, level in ahead), default=1) - 1
+        for k, _ in ahead if above else ():
+            blocks[k] = blocks[k][above:]
     text = "\n".join(front) + "\n\n" + "\n\n".join(b for b in blocks if b.strip()) + "\n"
     text, _ = autofix_text(text)
+    # An export writes "[equation]" where it lost a formula. Stuck to a typed formula, it is that formula's lost twin.
+    text, twins = re.subn(r"(\$@[^$\n]+\$[*_]*[.,;]?)\\?\[equation\]", r"\1", text)
+    if twins:
+        notes.append(LOST_TWINS + str(twins))
+    text = _consistent(text, title)
+    if content_type == "article":
+        from .settle import hide_links
+        cards, shown = False, []
+        for line in text.split("\n"):
+            cards = line.strip() != ":::" if line.startswith(":::") else cards
+            shown.append(line if cards or line.startswith(("```", "youtube:")) else hide_links(line))
+        text = "\n".join(shown)
     # image line numbers
     line_of = {}
     for number, line in enumerate(text.split("\n"), start=1):

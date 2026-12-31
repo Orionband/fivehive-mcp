@@ -247,8 +247,10 @@ def _left_right(tex: str) -> tuple[str, int]:
         if tok in CLOSE:
             if stack and stack[-1][1] == CLOSE[tok] and stack[-1][2] == depth:
                 pairs.append((stack.pop()[0], i))
+            elif stack and stack[-1][1] in "([" and tok in ")]" and stack[-1][2] == depth and "," in tokens[stack[-1][0]:i]:
+                pairs.append((stack.pop()[0], i))       # a half-open interval
             else:
-                # mismatched (e.g. half-open interval): drop openers at this depth
+                # mismatched: drop openers at this depth
                 stack = [s for s in stack if s[2] < depth]
     if not pairs:
         return tex, 0
@@ -340,7 +342,7 @@ def _mathrm(tex: str) -> tuple[str, int, int]:
 
 
 _UNIT_ALT = "|".join(re.escape(u) for u in SPACED_UNITS)
-_SPACED_UNIT_RE = re.compile(r"(?<=[\d}])\s*\\[,;\ ]\s*(?:\\(?:text|mathrm)\{(" + _UNIT_ALT + r")\}|(" + _UNIT_ALT + r")(?![A-Za-z{]))")
+_SPACED_UNIT_RE = re.compile(r"(?:(?<=[\d}])|(?<=[\dA-Za-z}] )|(?<=\b[A-Za-z]))\s*\\[,;\ ]\s*(?:\\(?:text|mathrm)\{(" + _UNIT_ALT + r")\}|(" + _UNIT_ALT + r")(?![A-Za-z{]))")
 _PLAIN_UNIT_RE = re.compile(r'(?<=[\d}])[ \t]+('+'|'.join(re.escape(u) for u in SPACED_UNITS if len(u)>1)+r')(?![A-Za-z{])')
 
 
@@ -399,6 +401,34 @@ def _relations(tex: str) -> tuple[str, int]:
                    for token, skip in zip(tokens, mask)), count
 
 
+# Names that mean nothing as a row of letters. Two-letter ones may be two variables, so they need the spaces of an operator.
+_NAMES = "alpha|beta|gamma|delta|epsilon|theta|lambda|sigma|omega|leq|geq|neq|approx|equiv|infty|cdot|times|implies"
+_BARE_COMMAND = re.compile(rf"(?<![\\A-Za-z])(?:({_NAMES})(?![A-Za-z])|(?<=[\s|)\]}}])(lt|gt|le|ge|ne)(?=\s*[-\d(\\]|\s+[a-zA-Z](?![a-zA-Z]))|(?<=[\w)}}] )(to)(?= [-\d(\\]| [a-zA-Z](?![a-zA-Z])))")
+_SLASHED = re.compile(rf"(^\s*|[({{=,]\s*)/\\?({_NAMES})(?![A-Za-z])")
+
+
+def _bare_commands(tex: str) -> tuple[str, int]:
+    tex, slashed = _SLASHED.subn(lambda m: m[1] + "\\" + m[2], tex)
+    tex, bare = _BARE_COMMAND.subn(lambda m: "\\" + (m[1] or m[2] or m[3]), tex)
+    return tex, slashed + bare
+
+
+def _outside_text(tex: str, change) -> tuple[str, int]:
+    """Apply a change to the parts of a formula that are math."""
+    tokens = tokenize(tex)
+    out, count, run = [], 0, []
+    for tok, skip in [*zip(tokens, _skip_mask(tokens)), ("", True)]:
+        if not skip:
+            run.append(tok)
+            continue
+        if run:
+            fixed, n = change("".join(run))
+            out.append(fixed)
+            count, run = count + n, []
+        out.append(tok)
+    return "".join(out), count
+
+
 def _unicode_outside_text(tex: str) -> tuple[str, int]:
     tokens = tokenize(tex)
     mask = _skip_mask(tokens)
@@ -420,10 +450,21 @@ def _unicode_outside_text(tex: str) -> tuple[str, int]:
     return "".join(out), count
 
 
+# "meters/min": after a unit and a slash, min and sec are minutes and seconds, not functions.
+_RATE = re.compile(r"(?<=\d)(?:\\[ ,;])?\s*\\text\{\s*([a-z]+)\s*\}\s*/\s*\\(min|sec)(?![A-Za-z])(?!\s*(?:\\left)?[(_^])")
+
+
+_DEGREES = re.compile(r"(?<=[\d}])\s*\^\s*(?:\{\s*\\circ\s*\}|\\circ)\s*([CF])(?![A-Za-z'_^(])")
+
+
 def fix_math(tex: str) -> tuple[str, dict]:
     counts: dict[str, int] = {}
+    tex, counts["degrees"] = _DEGREES.subn(lambda m: r"^{\circ}\text{" + m[1] + "}", tex)
+    tex, counts["rates"] = _RATE.subn(lambda m: r"\text{ " + m[1] + "/" + m[2] + "}", tex)
     tex, n = _unicode_outside_text(tex)
     counts["unicode"] = n
+    tex, n = _outside_text(tex, _bare_commands)
+    counts["commands"] = n
     tex, n = _units(tex)
     counts["units"] = n
     tex, ce, text = _mathrm(tex)

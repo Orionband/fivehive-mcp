@@ -305,6 +305,7 @@ class _Package:
         self.assets: list[dict] = []
         self.diagnostics: list[dict] = []
         self.image_root: Path | None = None
+        self._style_numbering: dict | None = None
 
     def read(self, name: str) -> bytes:
         if name in self.cache:
@@ -343,6 +344,20 @@ class _Package:
             return _numbering(self.xml("word/numbering.xml"))
         except KeyError:
             return {}
+
+    def style_numbering(self) -> dict:
+        """List settings that a paragraph inherits from its style, such as Word's "List Number"."""
+        if self._style_numbering is None:
+            self._style_numbering = {}
+            try:
+                styles = self.xml("word/styles.xml").findall("w:style", NS)
+            except KeyError:
+                styles = []
+            for style in styles:
+                found = style.find("w:pPr/w:numPr", NS)
+                if found is not None and found.find("w:numId", NS) is not None:
+                    self._style_numbering[_attr(style, "styleId")] = found
+        return self._style_numbering
 
     def hyperlink(self, rel_id: str | None) -> str | None:
         rel = self.rels.get(rel_id or "")
@@ -492,6 +507,8 @@ def _paragraph_runs(paragraph, package: _Package, node_id: str) -> list:
 def _list_info(paragraph, package: _Package, node_id: str):
     numbering = paragraph.find("w:pPr/w:numPr", NS)
     if numbering is None:
+        numbering = package.style_numbering().get(_style_id(paragraph) or "")
+    if numbering is None:
         return None, None
     num_id = _attr(numbering.find("w:numId", NS), "val") if numbering.find("w:numId", NS) is not None else None
     if not num_id or num_id == "0":
@@ -606,6 +623,29 @@ def _table_node(table, node_id: str, tab_id: str, package: _Package) -> dict:
     return {"nodeId": node_id, "tabId": tab_id, "kind": "table", "rows": rows}
 
 
+CHOICE_LABEL = re.compile(r"\(?([A-Ea-e])\s*[.)]")
+
+
+def _asks(cell) -> bool:
+    """Whether a table cell holds a whole question: a line followed by lettered choices."""
+    texts = [t for t in (_paragraph_text(p).strip() for p in cell if _local(p) == "p") if t]
+    labels = [(m[1].upper() if (m := CHOICE_LABEL.match(t)) else "") for t in texts]
+    return any(labels[n + 1:n + 4] == ["A", "B", "C"] and not labels[n] for n in range(len(texts)))
+
+
+def _unpacked(blocks: list) -> list:
+    """Tables that only set questions side by side, as their cells' own paragraphs, pictures and tables."""
+    out = []
+    for block in blocks:
+        cells = [c for row in block if _local(row) == "tr" for c in row if _local(c) == "tc"] if _local(block) == "tbl" else []
+        if any(_asks(c) for c in cells):
+            for cell in cells:
+                out += _unpacked([child for child in _body_children(cell) if _local(child) in {"p", "tbl", "oMath", "oMathPara"}])
+        else:
+            out.append(block)
+    return out
+
+
 def _nodes(blocks: list, tab_id: str, package: _Package) -> list:
     nodes = []
     for index, block in enumerate(blocks):
@@ -688,6 +728,17 @@ def _marker_indexes(blocks, title: str) -> list[int]:
     return [i for i, block in enumerate(blocks) if _local(block) == "p" and _paragraph_text(block).strip() == title]
 
 
+def opening_line(blocks) -> str:
+    return next((t for t in (_paragraph_text(b).strip() for b in blocks if _local(b) == "p") if t), "")[:120]
+
+
+def list_tabs(path) -> list[str]:
+    """The opening line of every tab in an exported document."""
+    with zipfile.ZipFile(path) as archive:
+        body = _Package(archive).xml("word/document.xml").find("w:body", NS)
+        return [opening_line(s["blocks"]) for s in _sections(body)] if body is not None else []
+
+
 def _select(sections: list[dict], tab_title: str | None, package: _Package, stem: str) -> list[tuple[str, list]]:
     described = [{"blocks": section["blocks"], "header": _header_text(section["props"], package)} for section in sections]
     if not tab_title:
@@ -699,6 +750,14 @@ def _select(sections: list[dict], tab_title: str | None, package: _Package, stem
     for section in described:
         if section["header"] == tab_title:
             return [(tab_title, section["blocks"])]
+    # Exported tabs carry no names, so accept the position ("Tab 3") or the tab's opening line.
+    wanted = tab_title.strip().casefold()
+    for index, section in enumerate(described):
+        if len(described) > 1 and wanted == f"tab {index + 1}":
+            return [(opening_line(section["blocks"]) or tab_title, section["blocks"])]
+    opened = [s for s in described if opening_line(s["blocks"]).casefold() == wanted]
+    if len(described) > 1 and len(opened) == 1:
+        return [(tab_title, opened[0]["blocks"])]
     for section in described:
         indexes = _marker_indexes(section["blocks"], tab_title)
         if not indexes:
@@ -786,7 +845,7 @@ def snapshot_from_docx(path: str, tab_title: str | None = None, image_dir: str |
         for index, (title, blocks) in enumerate(chosen):
             tab_id = f"tab-{index + 1}"
             tabs.append({"tabId": tab_id, "title": title})
-            normalized.extend(_nodes(blocks, tab_id, package))
+            normalized.extend(_nodes(_unpacked(blocks), tab_id, package))
         _regions(document, package)
         title = _document_title(package, source.stem)
         assets = package.assets

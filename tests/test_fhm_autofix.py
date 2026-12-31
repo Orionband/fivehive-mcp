@@ -53,8 +53,7 @@ UNCHANGED = [
     r"\sqrt[\frac{1}{2}]{x}",
     r"\left(a+b\right)",
     r"\left(x\right)",
-    "[1,2)",
-    "(1,2]",
+    "[1x2)",
     r"\text{(a+b)}",
     r"\text{[1,2)}",
     r"\begin{array}{|c|c|} a & b \\ c & d \end{array}",
@@ -142,7 +141,7 @@ def test_autofix_text_applies_each_category_without_adding_lines():
 
 
 def test_autofix_text_keeps_exponent_fractions_and_root_indexes():
-    text = r"$@x^{\frac{1}{2}}$ and $@\sqrt[3]{x}$ and $@[1,2)$"
+    text = r"$@x^{\frac{1}{2}}$ and $@\sqrt[3]{x}$"
     fixed, counts = autofix_text(text)
     assert fixed == text
     assert counts == {}
@@ -170,8 +169,14 @@ def test_units_dollar_space_and_leading_sign_are_fixed():
     assert counts["units"] == 2
 
 
-def test_prose_outside_math_is_unchanged():
-    text = "x² and \\frac{1}{2} and 12345 stay\n"
-    fixed, counts = autofix_text(text)
-    assert fixed == text
+def test_prose_is_unchanged_and_bare_latex_gets_its_delimiters():
+    fixed, counts = autofix_text("x² and 12345 stay\n")
+    assert fixed == "x² and 12345 stay\n"
     assert counts == {}
+    fixed, _ = autofix_text("one \\frac{1}{2} stays inline\n")
+    assert fixed == "one $@\\dfrac{1}{2}$ stays inline\n"
+
+
+def test_half_open_intervals_are_sized_like_closed_ones():
+    assert fix_math("[1,2)")[0] == r"\left[1,2\right)"
+    assert fix_math("(1,2]")[0] == r"\left(1,2\right]"

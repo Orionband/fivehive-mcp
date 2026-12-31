@@ -22,8 +22,8 @@ def is_author_byline(text: str, authors: str) -> bool:
 
 
 def without_editor_controls(text: str) -> str:
-    if text.strip() == 'Select an Image':
-        return ''
+    if re.search(r'(?:^|\s)Select an Image\s*$', text):      # the button under a picture, copied along with its caption
+        text = re.sub(r'\s*Select an Image\s*$', '', text)
     start = text.find(CONTROLS[0])
     if start < 0:
         return text
