@@ -17,9 +17,9 @@ LABEL = re.compile(r"^\(?([A-Ja-j])(?:\.\)|[.):])(?:\s+|(?=\S)|$)")
 NUMBER = re.compile(r"^(?:(?:Question|Problem|FRQ|Q)\s*#?\s*)?(\d{1,3})\s*[.):]*$", re.I)
 OWNER = re.compile(r"^(?:(?:Answer|Choice|Option)\s+)?\(?([A-J])\)?\s*[.:)]?(?:\s+(?:is\s+)?(in)?correct)?\s*[.:]?$", re.I)
 VERDICT = re.compile(r"^(?:(?:Answer|Choice|Option|Diagram)\s+)?\(?([A-J])\)?[.:)]?\s+is\s+(?:the\s+)?(in)?correct\b", re.I)
-KEYED = re.compile(r"^(?:Correct\s+)?Answer\s*:?\s*\(?([A-J])\)?(?=[\s:.)]|$)", re.I)
+KEYED = re.compile(r"^(?:the\s+)?(?:correct\s+(?:answer|choice|option)|answer|ans\b\.?)\s*(?:is\b)?\s*[:=]?\s*\(?([A-J])\)?(?=[\s:.)]|$)", re.I)
 TOPIC = re.compile(r"^(?:UNIT INFO|Topics?|Units?)\s*:?\s*(\d+\.\d+(?:\s*(?:,|&|and)\s*\d+\.\d+)*)", re.I)
-HEADERS = re.compile(r"^(?:answers?|answer key(?: and explanations?)?|key|(?:accuracy\s*\+\s*)?explanations?|solutions?|answers? and explanations?|units? and explanations?|[-–—_=* ]+)\s*:?$", re.I)
+HEADERS = re.compile(r"^(?:(?=.*\b(?:answers?|key|explanations?|solutions?)\b)(?:(?:answers?|key|explanations?|solutions?|accuracy|units?|and|[&+/])\s*)+|[-–—_=* ]+)\s*:?$", re.I)
 SHARED = re.compile(r"^Questions?\s+(\d+)\s*(?:[-–—]|to|through|and)\s*(\d+)\b", re.I)
 NUMBERED = re.compile(r"^(?:Question\s*)?(\d{1,2})(?:\.\)|[.):])\s+(?=\S)", re.I)
 JUDGED = re.compile(r"^(in)?correct\s*[.:!,-]\s*(?=\S)", re.I)
@@ -439,7 +439,23 @@ def _first_quiz(letters: list[str], speaks: list[bool], found: list[Line]) -> in
 
 
 def _suggest_questions(found: list[Line], content_type: str) -> str:
-    """The most plausible multiple-choice questions: the cheapest way to cut the lines into stems, choices and explanations."""
+    """The most plausible multiple-choice questions. Where the source letters its choices, lines without a letter are
+    taken for choices only when the lettered ones alone lead to nothing or leave lines over: some documents lost a part of their letters."""
+    strict, loose = (_cut_questions(found, content_type, own) for own in (True, False))
+    if not strict or not loose:
+        return strict or loose
+    return loose if _left_between(loose, found) < _left_between(strict, found) else strict
+
+
+def _left_between(offer: str, found: list[Line]) -> int:
+    """Lines between the first and the last question that belong to none."""
+    plan = read(offer, found)
+    placed = {n for q in plan.questions for n in q.stem + q.choices + q.why} | {n for lines_, _, _ in plan.shared for n in lines_}
+    return sum(n not in placed and not spare(found[n - 1]) for n in range(min(placed), max(placed)))
+
+
+def _cut_questions(found: list[Line], content_type: str, strict: bool) -> str:
+    """The cheapest way to cut the lines into stems, choices and explanations."""
     if content_type == "frq-set":
         return ""
     key = keyed(found)
@@ -476,7 +492,7 @@ def _suggest_questions(found: list[Line], content_type: str) -> str:
     def choice(i, k):
         if solid[i] or speaks[i] or aside[i] or SHARED.match(found[i].text):
             return 5.0
-        return (0.0 if letters[i] == "ABCDEFGHIJ"[k] else 5.0 if letters[i] else 2.5 if lettered else 1.0) + 3.0 * numbered[i] + 2.0 * asks[i]
+        return (0.0 if letters[i] == "ABCDEFGHIJ"[k] else 5.0 if letters[i] else 2.5 if lettered and strict else 1.0) + 3.0 * numbered[i] + 2.0 * asks[i]
 
     def stem(a, b):
         cost = 0.3 * (b - a - 1) - (1.0 if numbered[a] else 0.0)
@@ -819,7 +835,7 @@ def _bounded(found: list[Line], q: Question) -> bool:
 
 
 # "Explanation:", "Answer Key:", "Answer and Explanation:". A plain "Answer:" gives the letter and may stand beside one of these.
-TITLED = re.compile(r"(?:answers?\s*(?:and|&|/)?\s*)?(?:explanations?|rationales?|solutions?|key)\s*:", re.I)
+TITLED = re.compile(r"(?:answers?\s*(?:and|&|/)?\s*)?(?:explanations?|rationales?|reasoning|justifications?|solutions?|key)\s*:", re.I)
 
 
 def _title_of(text: str) -> str:
@@ -828,10 +844,10 @@ def _title_of(text: str) -> str:
 
 
 SUBPART = re.compile(r"\(?(i{1,3}|iv|v)[.)](?=\s|$)", re.I)
-AWARD = re.compile(r"^\W*\d+\s*(?:points?|pts?)\b", re.I)
+AWARD = re.compile(r"^\W*\d+\s*(?:points?|pts?|marks?)\b", re.I)
 
 
-PRINTED = re.compile(r"^\W*(\d+)\s*(?:points?|pts?)\W*$", re.I)
+PRINTED = re.compile(r"^\W*(\d+)\s*(?:points?|pts?|marks?)\W*$", re.I)
 
 
 def _points(pieces: list, label: str) -> float:

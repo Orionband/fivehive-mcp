@@ -10,6 +10,7 @@ selects that region.
 
 from __future__ import annotations
 
+import os
 import hashlib
 import json
 import posixpath
@@ -404,7 +405,10 @@ class _Package:
         if ext not in _MIME:
             ext = "bin"
         dest = self._image_dest(asset_id, ext)
-        dest.write_bytes(blob)
+        if not dest.exists() or dest.read_bytes() != blob:      # another chat may be reading the pictures of this same file
+            partial = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
+            partial.write_bytes(blob)
+            partial.replace(dest)
         asset = {
             "assetId": asset_id,
             "nodeId": node_id,

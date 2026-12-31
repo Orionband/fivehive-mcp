@@ -24,6 +24,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 
 import httpx
 
+from . import session
 from .assets import MAX_SOURCE_BYTES, prepare_image_upload
 from .fhm.autofix import autofix_text, describe
 from .fhm.katex_check import render_findings
@@ -67,18 +68,19 @@ def _read_json(path: Path, default=None):
 
 
 def _write_json(path: Path, value) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(path)
 
 
 def latest_job(config) -> str | None:
+    """The newest port of this chat, or else the newest one no other open chat is working on."""
     jobs = []
     for path in ports_root(config).iterdir():
         job = _read_json(path / "job.json")
         if job:
-            jobs.append((job.get("createdAt", ""), path.name))
-    return max(jobs)[1] if jobs else None
+            jobs.append((job.get("session") == session.current(config), job.get("createdAt", ""), path.name, job.get("session")))
+    return next((name for _, _, name, owner in sorted(jobs, key=lambda j: j[:3], reverse=True) if not session.elsewhere(config, owner)), None)
 
 
 def resolve_job(config, job_id: str | None) -> tuple[Path, dict]:
@@ -187,7 +189,7 @@ def start(config, *, snapshot: dict, content_type: str, destination: dict, title
     (root / 'source.txt').write_text(_source_text(slim, images), encoding='utf-8', newline='\n')
     (root / "reference.md").write_text(predraft.text, encoding="utf-8", newline='\n')
     (root / "draft.md").write_text(predraft.text, encoding="utf-8", newline='\n')
-    job = {"jobId": job_id, "createdAt": _now(), "contentType": content_type, "destination": destination,
+    job = {"jobId": job_id, "session": session.current(config), "createdAt": _now(), "contentType": content_type, "destination": destination,
            "referenceVersion":REFERENCE_VERSION,
            'sourceCoverage':predraft.coverage,
            'userSettings':{**settings,'time_minutes':time_minutes},

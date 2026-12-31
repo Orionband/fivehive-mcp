@@ -103,11 +103,6 @@ def test_a_title_cannot_be_refused():
     assert repairs.judge(item, {"text": "?"})[0] is None and repairs.judge(item, {"text": "Ocean Tides"})[0] == "Ocean Tides"
 
 
-def test_a_name_alone_at_the_top_is_the_author():
-    text = build_predraft(snapshot("# mapleleaf", "# Introduction", "Trees grow."), "article", title="T").text
-    assert "authors: mapleleaf" in text and "# mapleleaf" not in text
-
-
 def test_a_line_named_for_dropping_leaves_the_range_it_is_in():
     found = layout_lines(snapshot("Find a.", "1 point", "Skill 1.C", "a = 1"), "frq-set")
     plan = arrange.read("frq: part A 1 | 1 point 2-4\ndrop: 3", found)

@@ -367,6 +367,7 @@ def judge(item: Item, reply: dict) -> tuple[str | None, str]:
 
 def apply(text: str, accepted: list[tuple[Item, str]]) -> str:
     """Apply accepted replies; positions all refer to the same draft."""
+    from .recheck import AUTHOR
     edits, title = [], ""
     starts = _offsets(text)
     for item, value in accepted:
@@ -376,6 +377,11 @@ def apply(text: str, accepted: list[tuple[Item, str]]) -> str:
             edits.append((item.start, item.end, value))
         elif item.kind == "lines" and item.line == 1:       # something missing from the page; line 1 only stands for the page
             text = text.rstrip("\n") + "\n\n" + value.strip("\n") + "\n"
+        elif item.kind == "ask" and value.startswith(AUTHOR):
+            edits.append((starts[item.line - 1], starts[item.line] - 1, ""))
+            m = re.search(r"^authors:[ \t]*(.*)$", text, re.M)
+            if m:
+                edits.append((m.start(), m.end(), "authors: " + ", ".join(p for p in (m[1].strip(), value[len(AUTHOR):]) if p)))
         elif item.kind in {"lines", "ask", "pictures"}:
             edits.append((starts[item.line - 1], starts[max(item.line, item.last_line)] - 1, value))
         elif item.kind == "answer":

@@ -13,7 +13,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 from .fhm.parse import unescape_line
-from .fhm.predraft import BYLINE_RE, CREDIT_RE
+from .fhm.people import BYLINE as BYLINE_RE, CREDIT as CREDIT_RE, HANDLE
 from .reading import _as_read
 from .repairs import _sentences
 from .survival import _said
@@ -28,6 +28,7 @@ def _opening(text: str, words: int = 9) -> str:
     return " ".join(parts[:words]) + (" …" if len(parts) > words else "")
 
 
+AUTHOR = "author of the page: "
 EDITOR_NOTE = re.compile(r"[(\[](?!image)[^()\[\]]*\b(?:(?:when|before|while) (?:porting|publishing|uploading)|remove (?:this|when|before)|to[- ]?do|placeholder)\b[^()\[\]]*[)\]]", re.I)
 
 
@@ -183,6 +184,7 @@ def doubts(text: str) -> list[Doubt]:
     for count, card in enumerate(cards, 1):
         out += _about_card(lines, card, count, usual, above)
     inside, level, body = False, 1, _body(lines)
+    unsigned = not re.search(r"^authors:[ \t]*\S", "\n".join(lines[:body]), re.M)
     opening = next((n for n, l in enumerate(lines[body:], body + 1) if l.strip()), 0)      # may be the title
     for number, raw in enumerate(lines[body:], body + 1):
         if raw.startswith(":::"):
@@ -195,6 +197,18 @@ def doubts(text: str) -> list[Doubt]:
             kept = "".join(m for m in ("**", "__", "==") if note[0].count(m) % 2)       # emphasis that ends inside the note
             rest = " ".join((raw[:note.start()].rstrip() + kept + raw[note.end():]).split())
             out.append(Doubt(number, number, f'"{_opening(note[0], 14)}" reads like a note to whoever puts the page online, not to its readers. Is it? (yes removes it)', rest))
+            continue
+        plain = re.sub(r"^#+ ", "", _bare(raw)).strip()
+        below = next((l for l in lines[number:] if l.strip()), "")
+        if number == opening and unsigned and HANDLE.fullmatch(plain) and below.startswith("#"):
+            out.append(Doubt(number, number, f'the page opens with "{plain}" above its first heading. Is it the name of the author, not a word of the lesson? (yes moves it to the authors)', AUTHOR + plain))
+            continue
+        if not inside and BYLINE_RE.perhaps(plain):
+            name = BYLINE_RE.pattern.match(plain)["names"].strip(" .")
+            out.append(Doubt(number, number, f'"{_opening(plain, 14)}": does this say who wrote the page? (yes moves the name to the authors; no if it is part of the lesson)', AUTHOR + name))
+            continue
+        if not raw.startswith(":::") and CREDIT_RE.perhaps(plain):
+            out.append(Doubt(number, number, f'"{_opening(plain, 14)}": does this only say who checked or edited the page? (yes removes it; no if it is part of the lesson)', ""))
             continue
         if number != opening and not re.match(r"\w+ \d+:", words) and not inside and not raw.startswith(("#", "caption:", "- ", "|", ":::")) and _is_label(words) and len(words.split()) > 1:
             below = next((l for l in lines[number:] if l.strip()), "")
