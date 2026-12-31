@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import asdict
 
-from . import port, reading, repairs
+from . import port, reading, repairs, session
 from .recheck import AUTHOR
 from .fhm import arrange
 from .fhm.predraft import COVER_NOTE, LOST_TWINS, layout_lines
@@ -13,6 +14,7 @@ from .survival import _said
 
 SPAN = 6000     # characters of a passage that may be rearranged in one reply
 LIMIT = 40      # repairs shown per document in one reply
+RESUMABLE = 24 * 3600   # seconds after which a closed chat's unfinished documents are no longer picked up
 
 
 class Batch:
@@ -32,13 +34,41 @@ class Batch:
         port._write_json(self.path, self.jobs)
 
 
-def load(config) -> Batch:
-    return Batch(config.data_dir / "batch.json")
+def _own(config):
+    root = config.data_dir / "batches"
+    root.mkdir(parents=True, exist_ok=True)
+    return root / f"{session.current(config)}.json"
+
+
+def _take_over(config, job: str | None = None) -> None:
+    """After a restart of the server the chat goes on with its numbered documents. They are taken over only when there is no doubt
+    whose they are: the chat that had them is closed, and no other unfinished ones were left behind."""
+    own, left = _own(config), []
+    for path in own.parent.glob("*.json"):
+        if time.time() - path.stat().st_mtime > RESUMABLE or session.elsewhere(config, path.stem):
+            continue
+        jobs = port._read_json(path, {})
+        if any(entry["job"] == job for entry in jobs.values()) if job else not all(entry.get("checked") for entry in jobs.values()):
+            left.append(path)
+    if len(left) > 1:
+        raise port.PortError("Several earlier chats left documents unfinished, so the numbers could mean any of them. Import the documents of this chat again with port_documents.")
+    if left:
+        left[0].replace(own)
+
+
+def load(config, job: str | None = None) -> Batch:
+    """The numbered documents of this chat. Other chats have their own, with the same numbers."""
+    own = _own(config)
+    if not own.exists():
+        _take_over(config, job)
+    return Batch(own)
 
 
 def open_batch(config) -> Batch:
     """Continue the numbering while something is unfinished; otherwise start again at 1."""
-    batch = load(config)
+    batch = Batch(_own(config))
+    if not batch.path.exists():
+        batch.save()        # a chat that starts with an import has nothing to take over
     if batch.jobs and all(entry["saved"] for entry in batch.jobs.values()):
         batch.jobs = {}
     return batch
@@ -495,7 +525,7 @@ def flag(config, problems: list[dict], checked: list[str]) -> str:
 
 
 def entry_for(config, job: str) -> str | None:
-    return next((name for name, entry in load(config).jobs.items() if entry["job"] == job), None)
+    return next((name for name, entry in load(config, job).jobs.items() if entry["job"] == job), None)
 
 
 def finish_again(config, name: str, finish) -> str:
