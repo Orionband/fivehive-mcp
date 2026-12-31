@@ -18,7 +18,7 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 }
 
 function Add-CodexRegistration {
-  $section = "[mcp_servers.fivehive-mcp]`ncommand = '$Executable'`nargs = []`ncwd = '$McpRoot'`nstartup_timeout_sec = 30.0`n"
+  $section = "[mcp_servers.fivehive-mcp]`ncommand = '$Executable'`nargs = []`ncwd = '$McpRoot'`nstartup_timeout_sec = 30.0`ntool_timeout_sec = 600.0`n"
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $CodexConfig) | Out-Null
   if (-not (Test-Path $CodexConfig)) { New-Item -ItemType File -Force -Path $CodexConfig | Out-Null }
   $existing = Get-Content -LiteralPath $CodexConfig -Raw

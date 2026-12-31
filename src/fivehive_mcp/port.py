@@ -87,6 +87,9 @@ def resolve_job(config, job_id: str | None) -> tuple[Path, dict]:
     job_id = job_id or latest_job(config)
     if not job_id:
         raise PortError("No port job exists yet. Call start_port first.")
+    if job_id.strip("[]. ").isdigit():       # the number the replies give the document
+        from .batch import job_named
+        job_id = job_named(config, job_id.strip("[]. ")) or job_id
     root = job_root(config, job_id)
     return root, _read_json(root / "job.json")
 

@@ -472,6 +472,34 @@ class CompileResult:
     problems: list
 
 
+ITEM_RE = re.compile(r"\W*(?:\d{1,2}|[A-Za-z]|[ivx]{1,4})\W*[.)]\W*(?:\s|$)|[-•]\s")
+
+
+def _cell_lines(cell: str) -> list[str]:
+    """The lines of a cell that have to stay apart. The page shows a break in a cell as a space, which does no harm after a
+    finished sentence or inside one, but runs the items of a list into each other."""
+    out: list[str] = []
+    for line in filter(None, (part.strip() for part in cell.split("<br>"))):
+        ended = out and re.search(r"[.!?:;,/&+]\W*$", out[-1])
+        whole = out and all(out[-1].count(mark) % 2 == 0 for mark in ("**", "__", "=="))
+        if out and not (whole and (ITEM_RE.match(line) or not ended and not re.match(r"[a-z(]", line))):
+            out[-1] += "<br>" + line
+        else:
+            out.append(line)
+    return out
+
+
+def _displayed(rows: list[list[str]], header: bool) -> list[list[str]]:
+    """Rows as the page can show them: each line that must stay apart gets a row of its own."""
+    out = []
+    for number, row in enumerate(rows):
+        cells = [_cell_lines(cell) for cell in row]
+        if number == 0 and header:
+            cells = [["<br>".join(lines)] for lines in cells]
+        out += [[lines[n] if n < len(lines) else "" for lines in cells] for n in range(max((len(c) for c in cells), default=1) or 1)]
+    return out
+
+
 def _stable_id(prefix: str, *parts) -> str:
     digest = hashlib.sha256("\x1f".join(str(p) for p in parts).encode()).hexdigest()[:10]
     return f"{prefix}-{digest}"
@@ -617,7 +645,7 @@ def compile_article(doc: Document, image_url=None) -> CompileResult:
                 data["meta"]["start"] = block["start"]
             btype = "list"
         elif t == "table":
-            rows = [[inline.to_html(cell.replace("<br>", "\n"), "plain") for cell in row] for row in block["rows"]]
+            rows = [[inline.to_html(cell.replace("<br>", "\n"), "plain") for cell in row] for row in _displayed(block["rows"], bool(block["header"]))]
             btype, data = "table", {"withHeadings": bool(block["header"]), "content": rows}
         elif t == "image":
             caption = block.get("caption", "")
