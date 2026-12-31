@@ -129,6 +129,12 @@ def _esc(value: str) -> str:
     return html.escape(value, quote=False)
 
 
+def _around_math(inner: str, opening: str, closing: str) -> str:
+    """The website cleans the text between formulas piece by piece, so a tag must open and close within one piece."""
+    parts = re.split(r"(\$@[^$]+\$)", inner)
+    return "".join(part if index % 2 or not part.strip() else opening + part + closing for index, part in enumerate(parts))
+
+
 def nodes_to_html(nodes: list, mode: str = "block") -> str:
     """mode: block (article prose), question (question rich text), plain (table cells)."""
     out = []
@@ -150,7 +156,7 @@ def nodes_to_html(nodes: list, mode: str = "block") -> str:
                 out.append(inner)
         else:
             inner = nodes_to_html(node[1], mode)
-            out.append(inner if mode == "plain" else f"<{kind}>{inner}</{kind}>")
+            out.append(inner if mode == "plain" else _around_math(inner, f"<{kind}>", f"</{kind}>"))
     return "".join(out)
 
 

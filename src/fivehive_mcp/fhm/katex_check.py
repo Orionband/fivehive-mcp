@@ -2,7 +2,7 @@
 
 The bundled resources/katex files are the website's KaTeX version with mhchem,
 and MACROS mirrors the website's src/lib/katexConfig.ts. Local checks use
-Node only. Missing Node is reported; finish_port still verifies the real page.
+Node (or Bun) only. Missing Node is reported; finish_port still verifies the real page.
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ def formulas(text: str) -> list[tuple[int, str, bool]]:
 
 
 def _run_node(payload: str) -> list | None:
-    node = shutil.which("node")
+    node = shutil.which("node") or shutil.which("bun")
     if not node:
         return None
     script = _resources() / "node_check.js"
@@ -74,6 +74,16 @@ def _run_chromium(payload: str) -> list | None:
                 browser.close()
     except Exception:
         return None
+
+
+def render_errors(formulas_: list[str]) -> dict[int, str] | None:
+    """{index: message} for formulas KaTeX rejects; None when Node is unavailable."""
+    if not formulas_:
+        return {}
+    errors = _run_node(json.dumps({"macros": MACROS, "items": [{"tex": tex, "display": False} for tex in formulas_]}))
+    if errors is None:
+        return None
+    return {e["index"]: re.sub(r" at (?:position \d+|end of input):.*$", "", e["message"].replace("KaTeX parse error: ", ""), flags=re.S) for e in errors}
 
 
 def render_findings(text: str) -> list[Finding]:

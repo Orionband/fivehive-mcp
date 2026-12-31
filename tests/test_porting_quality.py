@@ -92,13 +92,13 @@ def test_mcp_stdio_default_tools_are_the_text_draft_surface():
     from mcp.client.stdio import stdio_client
 
     async def check():
-        env = {k: v for k, v in os.environ.items() if k != "FIVEHIVE_MCP_LEGACY_TOOLS"}
+        env = {k: v for k, v in os.environ.items() if k not in {"FIVEHIVE_MCP_LEGACY_TOOLS", "FIVEHIVE_MCP_MANUAL_TOOLS"}} | {"FIVEHIVE_MCP_MANUAL_TOOLS": "1"}
         async with stdio_client(StdioServerParameters(command=sys.executable, args=["-B", "-m", "fivehive_mcp.server"], env=env)) as (read, write):
             async with ClientSession(read, write) as client:
                 await client.initialize()
                 names = {tool.name for tool in (await client.list_tools()).tools}
                 assert names == {"doctor", "connect_website", "exchange_website", "disconnect", "list_destinations",
-                     "start_port", "read_draft_text", "read_source_text", "edit_draft", "write_draft", "batch_edit_draft", "replace_draft_lines", "check_port", "finish_port", "port_status", "read_port_report", "review_port_finding", "review_port_findings", "recheck_port_preview", "read_port_source", "copy_port_source", "remember_port_settings", "crop_choice_images", "confirm_choice_crops"}
+                     "port_documents", "read_layouts", "arrange_ports", "repair_ports", "read_ports", "flag_lines", "start_port", "read_draft_text", "read_source_text", "edit_draft", "write_draft", "batch_edit_draft", "replace_draft_lines", "check_port", "finish_port", "port_status", "read_port_report", "review_port_finding", "review_port_findings", "recheck_port_preview", "read_port_source", "copy_port_source", "remember_port_settings", "crop_choice_images", "confirm_choice_crops"}
                 tools = {tool.name: tool for tool in (await client.list_tools()).tools}
                 schema = tools['batch_edit_draft'].input_schema
                 assert schema['properties']['edits']['type'] == 'array'

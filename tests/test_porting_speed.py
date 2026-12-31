@@ -35,7 +35,7 @@ def test_safe_syntax_repairs_leave_currency_urls_and_real_row_breaks():
     text = r'Price $20. `\ unit { M }` https://example.org/$Q$ $@\begin{array}{c}a\\b\end{array}$'
     assert normalize_math(text) == text
     assert normalize_math('Price $20 and compare $Q$.') == 'Price $20 and compare $@Q$.'
-    assert normalize_math(r'An unfinished $@x requires discussion.') == r'An unfinished $@x requires discussion.'
+    assert normalize_math(r'An unfinished $@x requires discussion.') == r'An unfinished $@x$ requires discussion.'
 
 
 def test_consistent_array_layout_repairs_preserve_cell_values():
@@ -164,7 +164,7 @@ def test_ordered_summary_key_is_attached_without_inventing_rationales():
     ]]})
     q=next(b for b in parse_document(result.text).blocks if b['t']=='question')
     assert [c['correct'] for c in q['choices']]==[False,True]
-    assert 'Answer B is correct: water is needed. Answer A harms roots.' in result.text
+    assert result.text.rstrip().endswith('explanation:\nB is correct: water is needed.\n\nA harms roots.\n:::')
 
 
 def test_changed_choice_restatement_is_preserved_not_silently_dropped():

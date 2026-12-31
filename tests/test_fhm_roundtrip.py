@@ -300,9 +300,9 @@ Ask?
     _, result, _ = roundtrip(article(body))
     question = result.content["blocks"][0]["data"]["questions"][0]
     assert question["answers"] == ["1"]
-    assert question["content"]["value"] == "Stimulus link $@a$"
-    assert "https://example.test" not in question["content"]["value"]
-    assert question["question"]["value"] == "Ask?"
+    # A card inside an article shows only its question, so the shared text is part of it.
+    assert question["content"]["value"] == ""
+    assert question["question"]["value"] == "Stimulus link $@a$\n\nAsk?"
 
 
 def test_whole_document_roundtrips():

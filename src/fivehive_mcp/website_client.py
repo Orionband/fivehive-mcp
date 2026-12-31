@@ -1,5 +1,6 @@
 import httpx
 import re
+import threading
 from .config import Config
 from .credentials import load_secret
 from mcp.server.mcpserver.exceptions import ToolError
@@ -64,12 +65,21 @@ def safe_website_error(error: Exception) -> dict:
 class WebsiteClient:
     def __init__(self, config: Config):
         self.config = config
+        self._lock = threading.Lock()
+        self._credentials: tuple[str, str | None] | None = None
+
+    def _load_credentials(self) -> tuple[str, str | None]:
+        """Read the system keyring once. It is not safe to use from several upload threads: it can fail or hang."""
+        with self._lock:
+            if self._credentials is None:
+                token = load_secret(self.config.profile, "website-token")
+                if not token:
+                    raise RuntimeError("Website is not connected. Call connect_website first.")
+                self._credentials = token, load_secret(self.config.profile, "website-connection-id")
+            return self._credentials
 
     def _headers(self) -> dict[str, str]:
-        token = load_secret(self.config.profile, "website-token")
-        if not token:
-            raise RuntimeError("Website is not connected. Call connect_website first.")
-        connection_id = load_secret(self.config.profile, "website-connection-id")
+        token, connection_id = self._load_credentials()
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         if connection_id:
             headers["x-fivehive-connection-id"] = connection_id

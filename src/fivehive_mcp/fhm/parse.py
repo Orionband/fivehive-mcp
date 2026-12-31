@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass, field
 
 from . import inline
+from .syntax import unicode_math
 
 QUESTION_KINDS = {"mcq": "mcq", "multi": "multi-answer", "frq": "frq"}
 ALERT_KINDS = {"primary", "secondary", "info", "success", "warning", "danger", "light", "dark"}
@@ -541,10 +542,12 @@ def _strip_choice_prefixes(choices, ctx):
     letters = "ABCDEFGHIJ"
     pattern = re.compile(r"^\(?([A-Ja-j])(?:\.\)|\)|\.|:)\s+")
     matches = [pattern.match(c["text"]) for c in choices]
-    if choices and all(m and m.group(1).upper() == letters[i] for i, m in enumerate(matches)):
+    # Some choices may have lost theirs already; two that name their own place are labels, not content.
+    named = [m for i, m in enumerate(matches) if m and m.group(1).upper() == letters[i]]
+    if len(named) == sum(map(bool, matches)) and (len(named) > 1 or len(named) == len(choices)):
         for choice, m in zip(choices, matches):
-            choice["text"] = choice["text"][m.end():]
-        ctx.fix("answer letter prefixes removed", len(choices))
+            choice["text"] = choice["text"][m.end() if m else 0:]
+        ctx.fix("answer letter prefixes removed", len(named))
 
 
 def compile_question(q, ctx, pointer):
@@ -608,7 +611,8 @@ def compile_article(doc: Document, image_url=None) -> CompileResult:
         elif t == "para":
             btype, data = "paragraph", {"text": inline.to_html(block["text"])}
         elif t == "list":
-            data = {"style": block["style"], "meta": {}, "items": _list_items(block["items"], ctx)}
+            # Without a counter type the website shows an ordered list with no numbers.
+            data = {"style": block["style"], "meta": {"counterType": "numeric"} if block["style"] == "ordered" else {}, "items": _list_items(block["items"], ctx)}
             if block["style"] == "ordered" and block["start"] != 1:
                 data["meta"]["start"] = block["start"]
             btype = "list"
@@ -619,7 +623,7 @@ def compile_article(doc: Document, image_url=None) -> CompileResult:
             caption = block.get("caption", "")
             segments = inline.caption_segments(caption) if caption else []
             caption_plain = "".join(s["text"] for s in segments)
-            alt = block.get("alt") or inline.plain_text(caption, keep_math=False).strip()
+            alt = block.get("alt") or inline.plain_text(re.sub(r"\$@([^$]*)\$", lambda m: unicode_math(m[1]), caption), keep_math=False).strip()
             url = ctx.image(block["n"], f"/blocks/{index}/data/file/url", block["line"], caption)
             data = {"file": {"url": url}, "caption": caption_plain, "withBorder": False, "withBackground": False, "stretched": False, "centerImage": True}
             if segments:
@@ -651,6 +655,10 @@ def compile_article(doc: Document, image_url=None) -> CompileResult:
                 block_lines.append({"line": block["line"], "end": block["end"], "questions": []})
             card_index = len(blocks) - 1
             q_index = len(card["data"]["questions"])
+            if any(v.strip() for _, v in block["content"]):
+                # A card inside an article shows only the question itself, so what several questions share is said in each.
+                stem = [(n, re.sub(r"^(?:Question\s+)?\d+[.):]\s+", "", v) if not k else v) for k, (n, v) in enumerate(block["stem"])]
+                block = {**block, "content": [], "stem": [*block["content"], (block["line"], ""), *stem]}
             card["data"]["questions"].append(compile_question(block, ctx, f"/blocks/{card_index}/data/questions/{q_index}"))
             block_lines[-1]["end"] = block["end"]
             block_lines[-1]["questions"].append({"line": block["line"], "end": block["end"]})
